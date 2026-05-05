@@ -13,3 +13,4 @@ clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rmcp = { version = "0.16", features = ["client", "transport-io", "transport-child-process"] }

@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 mod asr;
 mod conv;
 mod llm;
+mod mcp;
 
 use conv::Conversation;
 
@@ -34,6 +35,11 @@ struct Args {
     /// Bind a UDP socket here for ASR utterances. If unset, read from stdin.
     #[arg(long)]
     asr_addr: Option<String>,
+
+    /// Spawn an MCP server subprocess. Repeatable. Each value is a shell-tokenised command.
+    /// Example: --mcp "npx -y @modelcontextprotocol/server-everything"
+    #[arg(long)]
+    mcp: Vec<String>,
 }
 
 fn spawn_stdin_reader() -> mpsc::Receiver<String> {
@@ -53,14 +59,29 @@ fn spawn_stdin_reader() -> mpsc::Receiver<String> {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("nabu_agent_rust=info,warn")),
         )
         .init();
 
     let args = Args::parse();
     let client = reqwest::Client::new();
+
+    // Spawn MCP servers
+    let mut registry = mcp::ToolRegistry::new();
+    for (i, spec) in args.mcp.iter().enumerate() {
+        let parts: Vec<String> = spec.split_whitespace().map(|s| s.to_string()).collect();
+        if parts.is_empty() { continue; }
+        let name = format!("mcp{}", i);
+        eprintln!("nabu-agent: spawning MCP server {name}: {:?}", parts);
+        let mc = mcp::McpClient::spawn(name.clone(), parts).await?;
+        eprintln!("nabu-agent: {name} exposed tools: {:?}", mc.tool_names());
+        registry.add(mc);
+    }
+    let tool_defs: Vec<serde_json::Value> = registry.openai_tool_defs();
+
     let mut conv = match args.system.as_deref() {
         Some(s) => Conversation::with_system(s),
         None => Conversation::new(),
@@ -71,11 +92,12 @@ async fn main() -> Result<()> {
         max_tokens: args.max_tokens,
         temperature: args.temperature,
         enable_thinking: args.enable_thinking,
+        tools: if tool_defs.is_empty() { None } else { Some(&tool_defs) },
     };
 
     eprintln!(
-        "nabu-agent: {} (model: {}, thinking: {})",
-        args.llm_url, args.model, args.enable_thinking
+        "nabu-agent: {} (model: {}, thinking: {}, tools: {})",
+        args.llm_url, args.model, args.enable_thinking, tool_defs.len()
     );
 
     let mut input_rx = match &args.asr_addr {
@@ -87,7 +109,7 @@ async fn main() -> Result<()> {
     };
 
     enum Outcome {
-        Done(anyhow::Result<String>),
+        Done(anyhow::Result<llm::StreamOutcome>),
         Interrupt(Option<String>),
     }
 
@@ -95,6 +117,7 @@ async fn main() -> Result<()> {
     eprintln!("[user] {first}");
     conv.push_user(first);
 
+    let mut asr_open = true;
     loop {
         let mut full = String::new();
         let outcome = tokio::select! {
@@ -103,19 +126,63 @@ async fn main() -> Result<()> {
                 print!("{d}");
                 let _ = std::io::stdout().flush();
             }) => Outcome::Done(res),
-            new_utt = input_rx.recv() => Outcome::Interrupt(new_utt),
+            new_utt = input_rx.recv(), if asr_open => Outcome::Interrupt(new_utt),
         };
         println!();
 
         match outcome {
-            Outcome::Done(Ok(_)) => {
-                conv.push_assistant(full);
-                match input_rx.recv().await {
-                    Some(utt) => {
-                        eprintln!("[user] {utt}");
-                        conv.push_user(utt);
+            Outcome::Done(Ok(stream_out)) => {
+                if stream_out.tool_calls.is_empty() {
+                    // Plain text turn complete.
+                    conv.push_assistant(stream_out.text);
+                    if !asr_open { return Ok(()); }
+                    match input_rx.recv().await {
+                        Some(utt) => {
+                            eprintln!("[user] {utt}");
+                            conv.push_user(utt);
+                        }
+                        None => return Ok(()),
                     }
-                    None => return Ok(()),
+                } else {
+                    // Model wants to call tools. Push assistant message + invoke each.
+                    let tc_json = serde_json::Value::Array(
+                        stream_out.tool_calls.iter().map(|tc| {
+                            serde_json::json!({
+                                "id": tc.id,
+                                "type": "function",
+                                "function": { "name": tc.name, "arguments": tc.arguments },
+                            })
+                        }).collect()
+                    );
+                    let assistant_text = if stream_out.text.is_empty() { None } else { Some(stream_out.text.clone()) };
+                    conv.push_assistant_with_tool_calls(assistant_text, tc_json);
+
+                    for tc in &stream_out.tool_calls {
+                        eprintln!("[tool_call] {}({})", tc.name, tc.arguments);
+                        let args: serde_json::Value = if tc.arguments.is_empty() {
+                            serde_json::Value::Null
+                        } else {
+                            match serde_json::from_str(&tc.arguments) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    let err = format!("(args parse error: {e})");
+                                    eprintln!("[tool_result {}] {err}", tc.name);
+                                    conv.push_tool_result(&tc.id, &tc.name, err);
+                                    continue;
+                                }
+                            }
+                        };
+                        let result = match registry.find_owner(&tc.name) {
+                            Some(mc) => match mc.call(&tc.name, args).await {
+                                Ok(s) => s,
+                                Err(e) => format!("(error: {e})"),
+                            },
+                            None => format!("(no MCP server exposes tool {})", tc.name),
+                        };
+                        eprintln!("[tool_result {}] {}", tc.name, result);
+                        conv.push_tool_result(&tc.id, &tc.name, result);
+                    }
+                    // Loop back into stream_chat without consuming a new user message.
                 }
             }
             Outcome::Done(Err(e)) => {
@@ -124,6 +191,7 @@ async fn main() -> Result<()> {
                     eprintln!("  caused by: {cause}");
                 }
                 conv.messages.pop();
+                if !asr_open { return Ok(()); }
                 match input_rx.recv().await {
                     Some(utt) => {
                         eprintln!("[user] {utt}");
@@ -141,10 +209,10 @@ async fn main() -> Result<()> {
                 conv.push_user(new_utt);
             }
             Outcome::Interrupt(None) => {
+                asr_open = false;
                 if !full.is_empty() {
                     conv.push_assistant(full);
                 }
-                return Ok(());
             }
         }
     }
