@@ -77,7 +77,7 @@ PoC of the in-process KV-splice approach. It's instructive to read but
               ▼
         ┌──────────────────┐
         │  llama-server    │       (or vLLM, ollama, OpenAI, …)
-        │  (Qwen3-0.6B)    │
+        │  (Qwen3 ≥ 4B)    │
         └──────────────────┘
 ```
 
@@ -271,13 +271,33 @@ For each step, validate before moving on:
 - Step 4: tool call → tool result → continued response. Multi-tool
   sequences work.
 
+## Model floor
+
+Use a **4B-class instruct model or larger** for this agent. Smaller
+models (validated against Qwen3.5-0.8B-Q6) are mechanically compatible
+— streaming, tool calls, abort-and-restart all work — but they fail
+behaviorally on the interrupt-and-redirect path: when the user
+interrupts mid-reply with "stop, count to 5", a small model tends to
+ignore the directive and resume / restart the previous topic, because
+the partial assistant text in history dominates its instruction
+following. Validated against Qwen3.5-4B-Q6: clean cut, obeys redirect.
+
+Tool calling exhibits the same effect: a small model can emit a
+correctly-shaped `tool_calls` delta, but is more likely to
+mis-prompt-engineer the call (wrong tool name, fabricated arguments)
+under conversational pressure.
+
+Treat 4B as the floor; bigger is better. Don't read "any
+OpenAI-compatible backend" as "any model" — it's an API contract, not
+a behavior guarantee.
+
 ## How to run llama-server (for testing)
 
 On the CUDA box (`192.168.0.192`, `ssh ayourtch@192.168.0.192`):
 
 ```sh
 cd ~/rust/nemotron-speech/tmp/llama.cpp
-./build/bin/llama-server -m ../Qwen3.5-0.8B-UD-Q6_K_XL.gguf -ngl 99 -c 32768 --host 0.0.0.0 --port 8080
+./build/bin/llama-server -m ../Qwen3.5-4B-UD-Q6_K_XL.gguf -ngl 99 -c 32768 --host 0.0.0.0 --port 8080
 ```
 
 That exposes `/v1/chat/completions`. The agent points at
