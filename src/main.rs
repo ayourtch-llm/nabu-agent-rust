@@ -1,0 +1,96 @@
+use anyhow::Result;
+use clap::Parser;
+use std::io::Write;
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+mod conv;
+mod llm;
+
+use conv::Conversation;
+
+#[derive(Parser, Debug)]
+#[command(name = "nabu-agent")]
+struct Args {
+    #[arg(long, default_value = "http://localhost:8080")]
+    llm_url: String,
+
+    #[arg(long, default_value = "local")]
+    model: String,
+
+    #[arg(long)]
+    system: Option<String>,
+
+    #[arg(long, default_value_t = 1024)]
+    max_tokens: u32,
+
+    #[arg(long, default_value_t = 0.7)]
+    temperature: f32,
+
+    #[arg(long)]
+    enable_thinking: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let args = Args::parse();
+    let client = reqwest::Client::new();
+    let mut conv = match args.system.as_deref() {
+        Some(s) => Conversation::with_system(s),
+        None => Conversation::new(),
+    };
+    let opts = llm::ChatOpts {
+        base_url: &args.llm_url,
+        model: &args.model,
+        max_tokens: args.max_tokens,
+        temperature: args.temperature,
+        enable_thinking: args.enable_thinking,
+    };
+
+    eprintln!(
+        "nabu-agent: {} (model: {}, thinking: {}). Type to chat, Ctrl-D to quit.",
+        args.llm_url, args.model, args.enable_thinking
+    );
+
+    let stdin = tokio::io::stdin();
+    let mut lines = BufReader::new(stdin).lines();
+
+    while let Some(line) = lines.next_line().await? {
+        let line = line.trim().to_string();
+        if line.is_empty() { continue; }
+        conv.push_user(line);
+
+        let mut full = String::new();
+        let res = llm::stream_chat(
+            &client,
+            &opts,
+            &conv.messages,
+            |d| {
+                full.push_str(d);
+                print!("{d}");
+                let _ = std::io::stdout().flush();
+            },
+        )
+        .await;
+        println!();
+
+        match res {
+            Ok(_) => conv.push_assistant(full),
+            Err(e) => {
+                eprintln!("[llm error] {e:#}");
+                for cause in e.chain().skip(1) {
+                    eprintln!("  caused by: {cause}");
+                }
+                conv.messages.pop();
+            }
+        }
+    }
+
+    Ok(())
+}
