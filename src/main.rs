@@ -2,7 +2,9 @@ use anyhow::Result;
 use clap::Parser;
 use std::io::Write;
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::mpsc;
 
+mod asr;
 mod conv;
 mod llm;
 
@@ -28,6 +30,24 @@ struct Args {
 
     #[arg(long)]
     enable_thinking: bool,
+
+    /// Bind a UDP socket here for ASR utterances. If unset, read from stdin.
+    #[arg(long)]
+    asr_addr: Option<String>,
+}
+
+fn spawn_stdin_reader() -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel(8);
+    tokio::spawn(async move {
+        let stdin = tokio::io::stdin();
+        let mut lines = BufReader::new(stdin).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let line = line.trim().to_string();
+            if line.is_empty() { continue; }
+            if tx.send(line).await.is_err() { break; }
+        }
+    });
+    rx
 }
 
 #[tokio::main]
@@ -54,29 +74,28 @@ async fn main() -> Result<()> {
     };
 
     eprintln!(
-        "nabu-agent: {} (model: {}, thinking: {}). Type to chat, Ctrl-D to quit.",
+        "nabu-agent: {} (model: {}, thinking: {})",
         args.llm_url, args.model, args.enable_thinking
     );
 
-    let stdin = tokio::io::stdin();
-    let mut lines = BufReader::new(stdin).lines();
+    let mut input_rx = match &args.asr_addr {
+        Some(addr) => asr::spawn_udp_listener(addr).await?,
+        None => {
+            eprintln!("nabu-agent: reading utterances from stdin (Ctrl-D to quit)");
+            spawn_stdin_reader()
+        }
+    };
 
-    while let Some(line) = lines.next_line().await? {
-        let line = line.trim().to_string();
-        if line.is_empty() { continue; }
-        conv.push_user(line);
+    while let Some(utterance) = input_rx.recv().await {
+        eprintln!("[user] {utterance}");
+        conv.push_user(utterance);
 
         let mut full = String::new();
-        let res = llm::stream_chat(
-            &client,
-            &opts,
-            &conv.messages,
-            |d| {
-                full.push_str(d);
-                print!("{d}");
-                let _ = std::io::stdout().flush();
-            },
-        )
+        let res = llm::stream_chat(&client, &opts, &conv.messages, |d| {
+            full.push_str(d);
+            print!("{d}");
+            let _ = std::io::stdout().flush();
+        })
         .await;
         println!();
 
