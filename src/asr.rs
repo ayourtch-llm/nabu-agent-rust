@@ -20,7 +20,12 @@ pub async fn spawn_udp_listener(addr: &str) -> Result<mpsc::Receiver<String>> {
                 }
             };
             let text = String::from_utf8_lossy(&buf[..n]);
-            let utt = text.trim().to_string();
+            let utt = text
+                .trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | '-')
+                })
+                .trim_end()
+                .to_string();
             if utt.is_empty() {
                 debug!("asr: dropping empty datagram from {peer}");
                 continue;
