@@ -86,30 +86,66 @@ async fn main() -> Result<()> {
         }
     };
 
-    while let Some(utterance) = input_rx.recv().await {
-        eprintln!("[user] {utterance}");
-        conv.push_user(utterance);
+    enum Outcome {
+        Done(anyhow::Result<String>),
+        Interrupt(Option<String>),
+    }
 
+    let Some(first) = input_rx.recv().await else { return Ok(()) };
+    eprintln!("[user] {first}");
+    conv.push_user(first);
+
+    loop {
         let mut full = String::new();
-        let res = llm::stream_chat(&client, &opts, &conv.messages, |d| {
-            full.push_str(d);
-            print!("{d}");
-            let _ = std::io::stdout().flush();
-        })
-        .await;
+        let outcome = tokio::select! {
+            res = llm::stream_chat(&client, &opts, &conv.messages, |d| {
+                full.push_str(d);
+                print!("{d}");
+                let _ = std::io::stdout().flush();
+            }) => Outcome::Done(res),
+            new_utt = input_rx.recv() => Outcome::Interrupt(new_utt),
+        };
         println!();
 
-        match res {
-            Ok(_) => conv.push_assistant(full),
-            Err(e) => {
+        match outcome {
+            Outcome::Done(Ok(_)) => {
+                conv.push_assistant(full);
+                match input_rx.recv().await {
+                    Some(utt) => {
+                        eprintln!("[user] {utt}");
+                        conv.push_user(utt);
+                    }
+                    None => return Ok(()),
+                }
+            }
+            Outcome::Done(Err(e)) => {
                 eprintln!("[llm error] {e:#}");
                 for cause in e.chain().skip(1) {
                     eprintln!("  caused by: {cause}");
                 }
                 conv.messages.pop();
+                match input_rx.recv().await {
+                    Some(utt) => {
+                        eprintln!("[user] {utt}");
+                        conv.push_user(utt);
+                    }
+                    None => return Ok(()),
+                }
+            }
+            Outcome::Interrupt(Some(new_utt)) => {
+                eprintln!("[interrupted]");
+                if !full.is_empty() {
+                    conv.push_assistant(full);
+                }
+                eprintln!("[user] {new_utt}");
+                conv.push_user(new_utt);
+            }
+            Outcome::Interrupt(None) => {
+                if !full.is_empty() {
+                    conv.push_assistant(full);
+                }
+                return Ok(());
             }
         }
     }
-
-    Ok(())
 }
