@@ -63,6 +63,22 @@ struct Args {
     mcp: Vec<String>,
 }
 
+/// First-emit-per-turn gate. Flips `pending` to false whether or not the URL
+/// fires (the bool tracks "have we emitted any audio for this turn yet?",
+/// which is independent of whether flushing is enabled). Best-effort POST
+/// runs on a blocking pool task so the agent loop never waits on it.
+fn flush_speak_queue_if_pending(pending: &mut bool, url: Option<&str>) {
+    if !std::mem::replace(pending, false) {
+        return;
+    }
+    let Some(url) = url else { return };
+    let url = url.to_string();
+    tokio::task::spawn_blocking(move || match tts::flush_post(&url) {
+        Ok(()) => eprintln!("tts flush POST {url} ok"),
+        Err(e) => tracing::warn!("tts flush POST {url} failed: {e:#}"),
+    });
+}
+
 fn spawn_stdin_reader() -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel(8);
     tokio::spawn(async move {
@@ -158,6 +174,11 @@ async fn main() -> Result<()> {
     conv.push_user(first);
 
     let mut asr_open = true;
+    // True at the start of each user-driven turn; flips false on the first
+    // sentence emitted to tts_tx for that turn. Drives the speak-server
+    // /flush POST so every new turn starts with a clean playback queue.
+    // Stays false across tool-call iterations within the same turn.
+    let mut pending_flush = true;
     loop {
         let mut full = String::new();
         let mut splitter = tts::SentenceSplitter::new();
@@ -169,6 +190,7 @@ async fn main() -> Result<()> {
                 if let Some(tx) = &tts_tx {
                     for sentence in splitter.push(d) {
                         echo_window.lock().expect("echo window poisoned").record(sentence.clone());
+                        flush_speak_queue_if_pending(&mut pending_flush, args.tts_flush_url.as_deref());
                         let _ = tx.try_send(sentence);
                     }
                 }
@@ -185,6 +207,7 @@ async fn main() -> Result<()> {
                             .lock()
                             .expect("echo window poisoned")
                             .record(tail.clone());
+                        flush_speak_queue_if_pending(&mut pending_flush, args.tts_flush_url.as_deref());
                         let _ = tx.try_send(tail);
                     }
                 }
@@ -196,6 +219,7 @@ async fn main() -> Result<()> {
                         Some(utt) => {
                             eprintln!("[user] {utt}");
                             conv.push_user(utt);
+                            pending_flush = true;
                         }
                         None => return Ok(()),
                     }
@@ -252,24 +276,19 @@ async fn main() -> Result<()> {
                     Some(utt) => {
                         eprintln!("[user] {utt}");
                         conv.push_user(utt);
+                        pending_flush = true;
                     }
                     None => return Ok(()),
                 }
             }
             Outcome::Interrupt(Some(new_utt)) => {
                 eprintln!("[interrupted]");
-                if let Some(url) = args.tts_flush_url.as_deref() {
-                    let url = url.to_string();
-                    tokio::task::spawn_blocking(move || match tts::flush_post(&url) {
-                        Ok(()) => eprintln!("tts flush POST {url} ok"),
-                        Err(e) => tracing::warn!("tts flush POST {url} failed: {e:#}"),
-                    });
-                }
                 if !full.is_empty() {
                     conv.push_assistant(full);
                 }
                 eprintln!("[user] {new_utt}");
                 conv.push_user(new_utt);
+                pending_flush = true;
             }
             Outcome::Interrupt(None) => {
                 asr_open = false;
