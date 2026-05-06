@@ -43,6 +43,13 @@ struct Args {
     #[arg(long)]
     tts_out: Option<String>,
 
+    /// Best-effort HTTP POST (no body) to this URL when the user interrupts
+    /// mid-reply, telling speak-server to drop its queued TTS audio so the
+    /// speakers actually go quiet within ~200ms. Off by default; opt-in.
+    /// Example: --tts-flush-url http://host:port/flush
+    #[arg(long)]
+    tts_flush_url: Option<String>,
+
     /// Drop incoming ASR utterances whose Jaccard token-similarity with a
     /// recent assistant sentence (last 30s) is at or above this threshold.
     /// 0.0 disables. Short inputs (≤2 tokens) always pass through so the
@@ -118,6 +125,10 @@ async fn main() -> Result<()> {
         Some(target) => Some(tts::spawn_udp_sender(target).await?),
         None => None,
     };
+
+    if let Some(url) = &args.tts_flush_url {
+        eprintln!("nabu-agent: TTS flush URL {url}");
+    }
 
     let echo_window = Arc::new(Mutex::new(tts::EchoWindow::new(Duration::from_secs(30))));
     if args.echo_dedup_threshold > 0.0 {
@@ -247,6 +258,13 @@ async fn main() -> Result<()> {
             }
             Outcome::Interrupt(Some(new_utt)) => {
                 eprintln!("[interrupted]");
+                if let Some(url) = args.tts_flush_url.as_deref() {
+                    let url = url.to_string();
+                    tokio::task::spawn_blocking(move || match tts::flush_post(&url) {
+                        Ok(()) => eprintln!("tts flush POST {url} ok"),
+                        Err(e) => tracing::warn!("tts flush POST {url} failed: {e:#}"),
+                    });
+                }
                 if !full.is_empty() {
                     conv.push_assistant(full);
                 }

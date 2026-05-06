@@ -6,6 +6,56 @@ use tokio::net::{UdpSocket, lookup_host};
 use tokio::sync::mpsc;
 use tracing::warn;
 
+/// Fire-and-forget HTTP POST with no body. Hand-rolled (mirrors the
+/// `--calibrate-url` pathway in nemotron-speech) to avoid pulling in an
+/// HTTP-client crate for one request. Used by the `--tts-flush-url`
+/// pathway on user interrupt: tells speak-server to drop its queued TTS
+/// audio so the speakers shut up promptly when the agent has logically
+/// stopped generating.
+pub fn flush_post(url: &str) -> Result<()> {
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow!("--tts-flush-url must start with http://"))?;
+    let (host_port, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let addr = host_port
+        .to_socket_addrs()
+        .with_context(|| format!("resolving {host_port}"))?
+        .next()
+        .ok_or_else(|| anyhow!("no addresses for {host_port}"))?;
+
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .with_context(|| format!("connecting to {addr}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).context("writing POST")?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .context("reading status line")?;
+    let trimmed = status_line.trim_end();
+    let code: u16 = trimmed
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&code) {
+        anyhow::bail!("HTTP {code}: {trimmed}");
+    }
+    Ok(())
+}
+
 pub async fn spawn_udp_sender(target: &str) -> Result<mpsc::Sender<String>> {
     let socket = UdpSocket::bind("0.0.0.0:0")
         .await
