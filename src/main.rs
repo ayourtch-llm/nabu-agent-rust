@@ -130,11 +130,17 @@ async fn main() -> Result<()> {
     let mut asr_open = true;
     loop {
         let mut full = String::new();
+        let mut splitter = tts::SentenceSplitter::new();
         let outcome = tokio::select! {
             res = llm::stream_chat(&client, &opts, &conv.messages, |d| {
                 full.push_str(d);
                 print!("{d}");
                 let _ = std::io::stdout().flush();
+                if let Some(tx) = &tts_tx {
+                    for sentence in splitter.push(d) {
+                        let _ = tx.try_send(sentence);
+                    }
+                }
             }) => Outcome::Done(res),
             new_utt = input_rx.recv(), if asr_open => Outcome::Interrupt(new_utt),
         };
@@ -143,8 +149,8 @@ async fn main() -> Result<()> {
         match outcome {
             Outcome::Done(Ok(stream_out)) => {
                 if let Some(tx) = &tts_tx {
-                    if !stream_out.text.is_empty() {
-                        let _ = tx.send(stream_out.text.clone()).await;
+                    if let Some(tail) = splitter.flush() {
+                        let _ = tx.try_send(tail);
                     }
                 }
                 if stream_out.tool_calls.is_empty() {
