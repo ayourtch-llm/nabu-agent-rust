@@ -61,6 +61,13 @@ struct Args {
     /// Example: --mcp "npx -y @modelcontextprotocol/server-everything"
     #[arg(long)]
     mcp: Vec<String>,
+
+    /// Diagnostic: pretty-print the JSON payload sent to the LLM
+    /// (`[llm-request]`) and the assembled response text
+    /// (`[llm-response]`, plus `[llm-tool-calls]` on tool-call turns) on
+    /// stderr each turn. Useful for reasoning about prompt assembly.
+    #[arg(long)]
+    log_llm: bool,
 }
 
 /// First-emit-per-turn gate. Flips `pending` to false whether or not the URL
@@ -182,6 +189,12 @@ async fn main() -> Result<()> {
     loop {
         let mut full = String::new();
         let mut splitter = tts::SentenceSplitter::new();
+        if args.log_llm {
+            match serde_json::to_string_pretty(&conv.messages) {
+                Ok(s) => eprintln!("[llm-request] {s}"),
+                Err(e) => eprintln!("[llm-request] (serialize error: {e})"),
+            }
+        }
         let outcome = tokio::select! {
             res = llm::stream_chat(&client, &opts, &conv.messages, |d| {
                 full.push_str(d);
@@ -201,6 +214,9 @@ async fn main() -> Result<()> {
 
         match outcome {
             Outcome::Done(Ok(stream_out)) => {
+                if args.log_llm {
+                    eprintln!("[llm-response] {}", stream_out.text);
+                }
                 if let Some(tx) = &tts_tx {
                     if let Some(tail) = splitter.flush() {
                         echo_window
@@ -234,6 +250,12 @@ async fn main() -> Result<()> {
                             })
                         }).collect()
                     );
+                    if args.log_llm {
+                        match serde_json::to_string_pretty(&tc_json) {
+                            Ok(s) => eprintln!("[llm-tool-calls] {s}"),
+                            Err(e) => eprintln!("[llm-tool-calls] (serialize error: {e})"),
+                        }
+                    }
                     let assistant_text = if stream_out.text.is_empty() { None } else { Some(stream_out.text.clone()) };
                     conv.push_assistant_with_tool_calls(assistant_text, tc_json);
 
