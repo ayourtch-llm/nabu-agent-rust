@@ -70,20 +70,24 @@ struct Args {
     log_llm: bool,
 }
 
-/// First-emit-per-turn gate. Flips `pending` to false whether or not the URL
-/// fires (the bool tracks "have we emitted any audio for this turn yet?",
-/// which is independent of whether flushing is enabled). Best-effort POST
-/// runs on a blocking pool task so the agent loop never waits on it.
-fn flush_speak_queue_if_pending(pending: &mut bool, url: Option<&str>) {
+/// First-emit-per-turn gate. Flips `pending` to false whether or not the
+/// sentinel actually goes out (the bool tracks "have we emitted any audio
+/// for this turn yet?", which is independent of TTS plumbing succeeding).
+///
+/// Sends "[FLUSH]" in-band on the same UDP channel as regular sentences.
+/// Going in-band — instead of an out-of-band HTTP POST to /flush — avoids
+/// a race where speak-server's HTTP handler drains the UDP socket and
+/// inadvertently swallows the just-arrived first sentence of the new turn.
+/// UDP from a single sender preserves order, so the sentinel is processed
+/// strictly before the first sentence that follows it.
+fn flush_speak_queue_if_pending(pending: &mut bool, tx: &mpsc::Sender<String>) {
     if !std::mem::replace(pending, false) {
         return;
     }
-    let Some(url) = url else { return };
-    let url = url.to_string();
-    tokio::task::spawn_blocking(move || match tts::flush_post(&url) {
-        Ok(()) => eprintln!("tts flush POST {url} ok"),
-        Err(e) => tracing::warn!("tts flush POST {url} failed: {e:#}"),
-    });
+    match tx.try_send("[FLUSH]".to_string()) {
+        Ok(()) => eprintln!("tts flush UDP sentinel sent"),
+        Err(e) => tracing::warn!("tts flush UDP sentinel send failed: {e}"),
+    }
 }
 
 fn spawn_stdin_reader() -> mpsc::Receiver<String> {
@@ -203,7 +207,7 @@ async fn main() -> Result<()> {
                 if let Some(tx) = &tts_tx {
                     for sentence in splitter.push(d) {
                         echo_window.lock().expect("echo window poisoned").record(sentence.clone());
-                        flush_speak_queue_if_pending(&mut pending_flush, args.tts_flush_url.as_deref());
+                        flush_speak_queue_if_pending(&mut pending_flush, tx);
                         let _ = tx.try_send(sentence);
                     }
                 }
@@ -223,7 +227,7 @@ async fn main() -> Result<()> {
                             .lock()
                             .expect("echo window poisoned")
                             .record(tail.clone());
-                        flush_speak_queue_if_pending(&mut pending_flush, args.tts_flush_url.as_deref());
+                        flush_speak_queue_if_pending(&mut pending_flush, tx);
                         let _ = tx.try_send(tail);
                     }
                 }

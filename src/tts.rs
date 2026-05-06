@@ -8,10 +8,10 @@ use tracing::warn;
 
 /// Fire-and-forget HTTP POST with no body. Hand-rolled (mirrors the
 /// `--calibrate-url` pathway in nemotron-speech) to avoid pulling in an
-/// HTTP-client crate for one request. Used by the `--tts-flush-url`
-/// pathway on user interrupt: tells speak-server to drop its queued TTS
-/// audio so the speakers shut up promptly when the agent has logically
-/// stopped generating.
+/// HTTP-client crate for one request. Currently unused — auto-flush moved
+/// to an in-band UDP "[FLUSH]" sentinel to dodge a drain-race in the HTTP
+/// handler. Kept for future external/panic-button hookup of `--tts-flush-url`.
+#[allow(dead_code)]
 pub fn flush_post(url: &str) -> Result<()> {
     use std::io::{BufRead, BufReader, Write as _};
     use std::net::{TcpStream, ToSocketAddrs};
