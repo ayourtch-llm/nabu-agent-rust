@@ -1,4 +1,7 @@
 use anyhow::{Context, Result, anyhow};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::net::{UdpSocket, lookup_host};
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -135,6 +138,112 @@ impl SentenceSplitter {
     }
 }
 
+/// Sliding window of recently emitted assistant sentences, used by the
+/// echo filter to drop incoming ASR text that's just the speaker output
+/// echoing back through the mic.
+pub struct EchoWindow {
+    entries: VecDeque<(Instant, String)>,
+    ttl: Duration,
+}
+
+impl EchoWindow {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            ttl,
+        }
+    }
+
+    pub fn record(&mut self, text: String) {
+        self.prune();
+        self.entries.push_back((Instant::now(), text));
+    }
+
+    /// Returns Some((similarity, age)) of the best match above `threshold`,
+    /// or None.
+    pub fn check(&mut self, text: &str, threshold: f64) -> Option<(f64, Duration)> {
+        self.prune();
+        let toks_a = tokenize(text);
+        if toks_a.is_empty() {
+            return None;
+        }
+        let mut best: Option<(f64, Instant)> = None;
+        for (t, s) in &self.entries {
+            let toks_b = tokenize(s);
+            let sim = jaccard(&toks_a, &toks_b);
+            if sim >= threshold && best.map_or(true, |(b, _)| sim > b) {
+                best = Some((sim, *t));
+            }
+        }
+        best.map(|(sim, t)| (sim, t.elapsed()))
+    }
+
+    fn prune(&mut self) {
+        let now = Instant::now();
+        while let Some((t, _)) = self.entries.front() {
+            if now.duration_since(*t) > self.ttl {
+                self.entries.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn tokenize(text: &str) -> HashSet<String> {
+    text.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count();
+    let union = a.union(b).count();
+    inter as f64 / union as f64
+}
+
+/// Wrap a raw utterance receiver with an echo filter. When `threshold > 0`,
+/// each incoming utterance with more than 2 tokens is checked against the
+/// shared window; matches at or above `threshold` are dropped (logged).
+/// `threshold == 0.0` disables the filter entirely (forwards everything).
+/// Short utterances (≤ 2 tokens) always pass through so users can interrupt
+/// with "ok"/"stop"/"no" even when those words appear in assistant output.
+pub fn spawn_echo_filter(
+    mut raw_rx: mpsc::Receiver<String>,
+    window: Arc<Mutex<EchoWindow>>,
+    threshold: f64,
+) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel::<String>(32);
+    tokio::spawn(async move {
+        while let Some(utt) = raw_rx.recv().await {
+            if threshold > 0.0 && tokenize(&utt).len() > 2 {
+                let hit = {
+                    let mut w = window.lock().expect("echo window poisoned");
+                    w.check(&utt, threshold)
+                };
+                if let Some((sim, age)) = hit {
+                    eprintln!(
+                        "echo dropped: '{utt}' (sim={sim:.2} vs assistant turn {:.1}s ago)",
+                        age.as_secs_f64()
+                    );
+                    continue;
+                }
+            }
+            if tx.send(utt).await.is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +359,64 @@ mod tests {
             emit_all("...Dr. Smith arrived. End."),
             vec!["...Dr. Smith arrived.".to_string(), "End.".to_string()]
         );
+    }
+
+    #[test]
+    fn tokenize_lowercases_and_strips_punctuation() {
+        let toks = tokenize("Hello, World! It's fine.");
+        // "it's" loses both apostrophe and dot; result is alnum-only.
+        assert!(toks.contains("hello"));
+        assert!(toks.contains("world"));
+        assert!(toks.contains("fine"));
+    }
+
+    #[test]
+    fn jaccard_identical_is_one_disjoint_is_zero() {
+        let a = tokenize("two plus two equals four");
+        let b = tokenize("two plus two equals four");
+        assert!((jaccard(&a, &b) - 1.0).abs() < 1e-9);
+
+        let c = tokenize("totally different words here");
+        assert!((jaccard(&a, &c) - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn jaccard_partial_overlap() {
+        let a = tokenize("two plus two equals four");
+        let b = tokenize("two plus two is four");
+        // a = {two, plus, equals, four}, b = {two, plus, is, four}
+        // intersection = {two, plus, four} = 3, union = 5 → 0.6
+        let s = jaccard(&a, &b);
+        assert!((s - 0.6).abs() < 1e-9, "expected ~0.6, got {s}");
+    }
+
+    #[test]
+    fn echo_window_records_and_matches_repeat() {
+        let mut w = EchoWindow::new(Duration::from_secs(30));
+        w.record("Two plus two equals four.".into());
+        let hit = w.check("two plus two equals four", 0.6);
+        assert!(hit.is_some(), "exact repeat should flag");
+        let (sim, _) = hit.unwrap();
+        assert!(
+            sim >= 0.99,
+            "exact repeat similarity should be ~1.0, got {sim}"
+        );
+    }
+
+    #[test]
+    fn echo_window_below_threshold_passes() {
+        let mut w = EchoWindow::new(Duration::from_secs(30));
+        w.record("The quick brown fox jumps over the lazy dog.".into());
+        // Disjoint user input — well below 0.6.
+        assert!(w.check("what is the weather today", 0.6).is_none());
+    }
+
+    #[test]
+    fn echo_window_prunes_expired() {
+        let mut w = EchoWindow::new(Duration::from_millis(10));
+        w.record("ephemeral phrase here".into());
+        std::thread::sleep(Duration::from_millis(20));
+        // After TTL, prune drops the entry.
+        assert!(w.check("ephemeral phrase here", 0.6).is_none());
     }
 }

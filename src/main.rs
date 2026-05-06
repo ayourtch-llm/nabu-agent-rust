@@ -1,6 +1,8 @@
 use anyhow::Result;
 use clap::Parser;
 use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
@@ -40,6 +42,13 @@ struct Args {
     /// Send each completed assistant turn as a UDP datagram to host:port (e.g. a kokoro-tts speak-server).
     #[arg(long)]
     tts_out: Option<String>,
+
+    /// Drop incoming ASR utterances whose Jaccard token-similarity with a
+    /// recent assistant sentence (last 30s) is at or above this threshold.
+    /// 0.0 disables. Short inputs (≤2 tokens) always pass through so the
+    /// user can still interrupt with "ok"/"stop"/"no".
+    #[arg(long, default_value_t = 0.6)]
+    echo_dedup_threshold: f64,
 
     /// Spawn an MCP server subprocess. Repeatable. Each value is a shell-tokenised command.
     /// Example: --mcp "npx -y @modelcontextprotocol/server-everything"
@@ -110,13 +119,23 @@ async fn main() -> Result<()> {
         None => None,
     };
 
-    let mut input_rx = match &args.asr_addr {
+    let echo_window = Arc::new(Mutex::new(tts::EchoWindow::new(Duration::from_secs(30))));
+    if args.echo_dedup_threshold > 0.0 {
+        eprintln!(
+            "nabu-agent: echo dedup threshold {:.2} (30s window)",
+            args.echo_dedup_threshold
+        );
+    }
+
+    let raw_input_rx = match &args.asr_addr {
         Some(addr) => asr::spawn_udp_listener(addr).await?,
         None => {
             eprintln!("nabu-agent: reading utterances from stdin (Ctrl-D to quit)");
             spawn_stdin_reader()
         }
     };
+    let mut input_rx =
+        tts::spawn_echo_filter(raw_input_rx, echo_window.clone(), args.echo_dedup_threshold);
 
     enum Outcome {
         Done(anyhow::Result<llm::StreamOutcome>),
@@ -138,6 +157,7 @@ async fn main() -> Result<()> {
                 let _ = std::io::stdout().flush();
                 if let Some(tx) = &tts_tx {
                     for sentence in splitter.push(d) {
+                        echo_window.lock().expect("echo window poisoned").record(sentence.clone());
                         let _ = tx.try_send(sentence);
                     }
                 }
@@ -150,6 +170,10 @@ async fn main() -> Result<()> {
             Outcome::Done(Ok(stream_out)) => {
                 if let Some(tx) = &tts_tx {
                     if let Some(tail) = splitter.flush() {
+                        echo_window
+                            .lock()
+                            .expect("echo window poisoned")
+                            .record(tail.clone());
                         let _ = tx.try_send(tail);
                     }
                 }
