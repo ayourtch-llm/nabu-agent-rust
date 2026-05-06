@@ -8,6 +8,7 @@ mod asr;
 mod conv;
 mod llm;
 mod mcp;
+mod tts;
 
 use conv::Conversation;
 
@@ -35,6 +36,10 @@ struct Args {
     /// Bind a UDP socket here for ASR utterances. If unset, read from stdin.
     #[arg(long)]
     asr_addr: Option<String>,
+
+    /// Send each completed assistant turn as a UDP datagram to host:port (e.g. a kokoro-tts speak-server).
+    #[arg(long)]
+    tts_out: Option<String>,
 
     /// Spawn an MCP server subprocess. Repeatable. Each value is a shell-tokenised command.
     /// Example: --mcp "npx -y @modelcontextprotocol/server-everything"
@@ -100,6 +105,11 @@ async fn main() -> Result<()> {
         args.llm_url, args.model, args.enable_thinking, tool_defs.len()
     );
 
+    let tts_tx = match &args.tts_out {
+        Some(target) => Some(tts::spawn_udp_sender(target).await?),
+        None => None,
+    };
+
     let mut input_rx = match &args.asr_addr {
         Some(addr) => asr::spawn_udp_listener(addr).await?,
         None => {
@@ -132,6 +142,11 @@ async fn main() -> Result<()> {
 
         match outcome {
             Outcome::Done(Ok(stream_out)) => {
+                if let Some(tx) = &tts_tx {
+                    if !stream_out.text.is_empty() {
+                        let _ = tx.send(stream_out.text.clone()).await;
+                    }
+                }
                 if stream_out.tool_calls.is_empty() {
                     // Plain text turn complete.
                     conv.push_assistant(stream_out.text);
