@@ -161,16 +161,41 @@ Additional voices (e.g. `af_bella.pt`) live alongside `af_heart.pt` in the upstr
 
 The running backend is the **`ds4-server`** binary serving a quantized **DeepSeek V4 Flash** GGUF.
 
-| Asset | Path on box | Approx. size |
+| Asset | Path on box (fresh build) | Approx. size |
 |---|---|---|
-| Server binary | `~/ds4-server` | (unknown — custom binary) |
-| Model weights | `~/gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2.gguf` | (~100 GB-class, quantized) |
+| Server binary | `~/ds4/ds4-server` | (custom binary, build from source) |
+| Model weights | `~/ds4/gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2.gguf` | (~100 GB-class, Q2 IQ2XXS quant) |
 
 The server advertises engine id `ds4.c` and model id `deepseek-v4-flash` at `GET /v1/models`. See the **LLM backend** section below for endpoint quirks.
 
-> **TODO (reconstruction gap):** the provenance of the `ds4-server` binary and the exact GGUF model file is **not documented in this repo set**. Andrew needs to fill in: where the `ds4-server` build comes from (source repo? prebuilt?), and where the quantized DeepSeek V4 Flash GGUF was obtained (Hugging Face mirror? local quantization recipe?).
+**Source repo:** [`github.com/antirez/ds4`](https://github.com/antirez/ds4). `ds4` is a **single-model** inference engine: it supports only DeepSeek V4 Flash and is deliberately not a generic GGUF runtime. The implementation is hand-rolled for this one model with Metal kernels on macOS and CUDA kernels on Linux, and emphasizes a compressed KV cache with disk persistence (the `--kv-disk-dir` / `--kv-disk-space-mb` flags in the bring-up command below).
 
-**Substitution path.** The voice loop is decoupled from this specific backend. Any OpenAI-compatible HTTP server hosting a reasoning-capable model (Qwen3 instruct via `llama-server`, vLLM, etc.) works. Swap by changing `--llm-url` on the agent (see the LLM backend section for which fields the agent sends and which the alternative backend must tolerate).
+**Build recipe (one-time, on the box):**
+
+```bash
+cd ~ && git clone https://github.com/antirez/ds4.git
+cd ds4
+make                          # auto-picks CUDA on Linux, Metal on macOS;
+                              # use `make cpu` for CPU-only Linux
+./download_model.sh q2        # Q2 quant, fits ~128 GB RAM boxes — matches Andrew's running setup
+# Result: binary at ~/ds4/ds4-server, weights at ~/ds4/gguf/DeepSeek-V4-Flash-...gguf
+```
+
+No autogen / cmake — plain `make`. CUDA toolkit (nvcc + matching driver) is already required for `transcribe_live --features cuda`; ds4's CUDA build uses the same toolchain and adds no new system deps beyond the Build-section list.
+
+**Model variants** (`download_model.sh` arg):
+
+| Arg | RAM footprint | Notes |
+|---|---|---|
+| `q2` | ~128 GB | Q2 IQ2XXS quant. Andrew's running setup. |
+| `q4` | ≥256 GB | Q4 quant, higher quality, needs a bigger box. |
+| `mtp` | extra | Optional speculative-decoding weights, on top of q2 or q4. |
+
+Source on Hugging Face: [`antirez/deepseek-v4-gguf`](https://huggingface.co/antirez/deepseek-v4-gguf). Public files; no HF auth required (a token is supported for higher pull rate limits but optional).
+
+**Note on layout drift.** Andrew's running box uses a flattened layout (`~/ds4-server`, `~/gguf/...`) inherited from an earlier manual install. A fresh build per the recipe above lives at `~/ds4/` and is launched from there: `cd ~/ds4 && ./ds4-server -m gguf/<file>.gguf ...`. Both work; the **Bring-up procedure** step 1 below documents the fresh-build path. The exact GGUF filename will match whatever `download_model.sh q2` produces — if it differs from the literal name above in newer ds4 versions, `ls gguf/` to see.
+
+**Substitution path.** With ds4 now documented, the loop is no longer blocked on this engine for reconstruction. The `--llm-url` flag on the agent still lets you swap to any OpenAI-compatible HTTP server (Qwen3 instruct via `llama-server`, vLLM, etc.) — useful for portability, for boxes smaller than ~128 GB RAM that cannot host the Q2 quant, or for backends without the visible-CoT latency cost (see Known limitations). See the LLM backend section for which fields the agent sends and which the alternative backend must tolerate.
 
 ## Components
 
@@ -328,6 +353,7 @@ Numbered, ordered, copy-pasteable. Each step has a verification. Order: box LLM 
 ### 1. Start LLM server on box
 
 ```bash
+cd ~/ds4
 ./ds4-server \
   -m gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2.gguf \
   --ctx 256000 \
@@ -336,7 +362,7 @@ Numbered, ordered, copy-pasteable. Each step has a verification. Order: box LLM 
   --host 0.0.0.0
 ```
 
-(Runs in the home directory; `gguf/` is a relative path inside `~`.)
+(`gguf/` is a relative path inside `~/ds4`; the exact filename matches whatever `download_model.sh q2` placed there — `ls gguf/` if it has drifted in a newer ds4 version.)
 
 **Verify** from the Mac:
 
@@ -458,7 +484,7 @@ All `nabu-agent-rust` flags:
 - **Real-time pacing feels marginal** → check whether the UDP paths are routing over Tailscale (`gx10-96b6`) instead of LAN (`192.168.0.192`). LAN only for the audio paths.
 - **AEC ERLE is ~0 dB after restart** → calibration phrase may not have fired. Confirm `transcribe_live` was launched with `--calibrate-url http://192.168.0.175:9878/calibrate` and speak-server's HTTP listener is up before transcribe_live starts. Manual recovery: `curl -X POST http://127.0.0.1:9878/calibrate`.
 - **ASR transcribes the assistant's own voice as user input** → AEC is leaking. Either tune `--webrtc-stream-delay-ms`, or rely on the agent's `--echo-dedup-threshold` (default 0.6) as a textual safety net.
-- **`ds4-server` binary missing on box** → provenance is currently undocumented; see **Obtain model artifacts → LLM model + inference engine** and ask Andrew. Workaround: point `--llm-url` at any OpenAI-compatible alternative (e.g. `llama-server` on the box) — the agent does not depend on this specific engine.
+- **`ds4-server` binary missing on box** → build from source per **Obtain model artifacts → LLM model + inference engine**: `git clone https://github.com/antirez/ds4.git && cd ds4 && make && ./download_model.sh q2`. Workaround if the box is too small for the Q2 quant (≪128 GB RAM): point `--llm-url` at any OpenAI-compatible alternative (e.g. `llama-server` on the box) — the agent does not depend on this specific engine.
 - **Kokoro model files missing** (`speak-server` errors loading `model.safetensors` or `voices/af_heart.safetensors`) → see **Obtain model artifacts → TTS models**. Recipe A (`cargo run --release --bin download-model`) is the primary path; Recipe B (`curl`) is the TLS fallback.
 - **Nemotron model files missing** (`transcribe_live` errors loading `--st` / `--tok` paths) → run `bash tools/get_model.sh` from `~/rust/nemotron-speech`. Idempotent; safe to re-run.
 - **`tools/get_model.sh` fails on torch/safetensors check** → install Python deps: `python3 -m pip install torch safetensors`.
