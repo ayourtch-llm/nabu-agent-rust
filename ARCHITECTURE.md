@@ -1,6 +1,6 @@
 # nabu-agent voice loop — architecture and setup
 
-This document describes the full-duplex voice loop built around `nabu-agent-rust`. It is self-contained: a future user with three fresh clones (`kokoro-tts`, `nemotron-speech`, `nabu-agent-rust`) plus a working LLM backend can reconstruct the running system from this file alone.
+This document describes the full-duplex voice loop built around `nabu-agent-rust`. It is a **complete reconstruction guide**: a future user with only this file in hand can obtain the source, fetch the models, build the binaries, and bring the full system back up from cold.
 
 ## Overview
 
@@ -27,6 +27,150 @@ A push-to-talk-free voice loop. The Mac captures microphone audio and streams it
 ```
 
 A side channel on `speak-server` HTTP (port 9878) exposes `/calibrate` (used by `transcribe_live --calibrate-url` at startup to lock AEC delay/gain) and `/flush` (legacy out-of-band queue flush, now superseded by the in-band `[FLUSH]` UDP sentinel).
+
+## Prerequisites
+
+Before any clone or build, the host machines must satisfy these baselines.
+
+### Hardware
+
+- **Mac (TTS + agent + mic capture).** Apple Silicon. The running setup is an M1; later M-series should be fine. Intel Macs are untested but candle's CPU path is portable. ~8 GB free disk for repos+models.
+- **Linux box (ASR + LLM).** Must have an NVIDIA CUDA-capable GPU. The running setup is a Grace ARM + Blackwell box at `192.168.0.192` on LAN (also reachable as `gx10-96b6` over Tailscale — but **use the LAN address** for streaming; Tailscale latency breaks real-time pacing). Any reasonably modern x86_64 + NVIDIA GPU box should work. ~15 GB free disk for repos+models+LLM weights.
+
+### Operating systems
+
+- **Mac:** macOS Darwin 24+ (Sonoma / Sequoia). Older releases may work; not validated.
+- **Box:** Debian or Ubuntu (running setup uses recent Debian on ARM). Other distros should work — only the apt package names need adapting.
+
+### Network
+
+- Both machines on the same LAN.
+- Box reachable from Mac on **UDP ports 9998, 9999** (audio paths) and **TCP port 8000** (LLM HTTP).
+- Mac reachable from box on **UDP ports 9876, 9877** and **TCP port 9878** (speak-server HTTP control plane).
+- Mac firewall: macOS will prompt the first time each newly-built binary tries to open a socket. Acknowledge the popups.
+
+### Audio devices (Mac only)
+
+- Any cpal-compatible input + output device. Built-in mic + built-in speakers work, but acoustic AEC degrades during long monologues (see Known limitations).
+- Recommended for hands-free use: directional USB mic + headphones (or external speaker that does not feed back into the mic).
+- Sample rate is fixed at 16 kHz mono in the pipeline; cpal resamples internally.
+
+### Software baseline
+
+- **Rust stable** via `rustup` (running setup uses recent stable; 1.75+ should be sufficient).
+- **git**, **ssh**, **curl**, **tar**, **python3** with `torch` and `safetensors` (needed once for weight conversion on both repos).
+- **System packages**: see the Build section for per-platform `apt`/`brew` dependencies.
+
+## Obtain source code
+
+Three repos make up the loop. Conventional path is `~/rust/<name>`. The agent repo is **local-only** — there is no public remote — so a fresh reconstruction must come from a tarball / copy of an existing checkout (or, if you are reading this file from inside that checkout, the source is already in your hands).
+
+| Repo | Origin | Notes |
+|---|---|---|
+| `kokoro-tts` | `git@github.com:ayourtch-llm/kokoro-tts.git` | TTS model + `speak-server`. |
+| `nemotron-speech` | `git@github.com:ayourtch-llm/nemotron-speech.git` | Streaming ASR, `transcribe_live`, `udp_mic_send`, AEC kernels. |
+| `nabu-agent-rust` | **no remote — local only** | Agent. Reconstruction requires obtaining a tarball/copy from the original author. If a fresh instance is reading this from the repo itself, the source is already in hand. |
+
+```bash
+mkdir -p ~/rust && cd ~/rust
+git clone git@github.com:ayourtch-llm/kokoro-tts.git
+git clone git@github.com:ayourtch-llm/nemotron-speech.git
+# nabu-agent-rust: copy/tarball from existing checkout, e.g.
+#   rsync -a old-machine:~/rust/nabu-agent-rust/ ~/rust/nabu-agent-rust/
+```
+
+`nemotron-speech` is cloned on **both** machines (Mac uses `udp_mic_send`; box uses `transcribe_live`). `kokoro-tts` is cloned only on the Mac. `nabu-agent-rust` is cloned only on the Mac.
+
+When pulling updates later: `kokoro-tts` and `nemotron-speech` track origin/main. `nabu-agent-rust` has no remote — `git pull` will fail and that is expected. Preserve local commits.
+
+## Obtain model artifacts
+
+Three model bundles must be in place before launch. Sizes are approximate.
+
+### ASR model (`nemotron-speech`, on the box)
+
+Files land in `~/rust/nemotron-speech/models/`:
+
+| File | Approx. size | Purpose |
+|---|---|---|
+| `nemotron-speech-streaming-en-0.6b.nemo` | ~2.4 GB | Original NVIDIA NeMo tarball. Source of truth. |
+| `nemotron-speech-streaming-en-0.6b.safetensors` | ~2.3 GB | Converted weights consumed by `transcribe_live --st`. |
+| `tokenizer.model` | ~250 KB | SentencePiece tokenizer consumed by `--tok`. |
+| `extracted/` | ~5 GB | Intermediate untar of the .nemo (kept for re-derivation). |
+
+Origin: NVIDIA's [`nvidia/nemotron-speech-streaming-en-0.6b`](https://huggingface.co/nvidia/nemotron-speech-streaming-en-0.6b) on Hugging Face. The repo ships an idempotent download+extract+convert script at `tools/get_model.sh`. Re-running is safe — each step skips if its output already exists.
+
+```bash
+cd ~/rust/nemotron-speech
+# Python prerequisites (one-time, on the box):
+python3 -m pip install torch safetensors
+# Then:
+bash tools/get_model.sh
+```
+
+What the script does (read it for receipts):
+1. Verifies `curl`, `tar`, `python3`, and Python `torch` + `safetensors` are present.
+2. Downloads `nemotron-speech-streaming-en-0.6b.nemo` from `https://huggingface.co/nvidia/nemotron-speech-streaming-en-0.6b/resolve/main/...` (no HF login required for this model).
+3. Untars `.nemo` into `models/extracted/`.
+4. Runs `tools/convert_nemo.py --ckpt models/extracted/model_weights.ckpt --out models/nemotron-speech-streaming-en-0.6b.safetensors`.
+5. Copies the SentencePiece `*tokenizer.model` out of `extracted/` to `models/tokenizer.model`.
+
+The script is `set -euo pipefail`-strict and prints `==>` / `✓` markers per step. It does **not** require `huggingface-cli`; plain `curl` is used.
+
+### TTS models (`kokoro-tts`, on the Mac)
+
+Files land in `~/rust/kokoro-tts/models/`:
+
+| File | Approx. size | Purpose |
+|---|---|---|
+| `kokoro-v1_0.pth` | ~312 MB | Original PyTorch checkpoint. |
+| `model.safetensors` | ~312 MB | Converted weights consumed by `speak-server`. |
+| `config.json` | ~2.3 KB | Model config. |
+| `voices/af_heart.pt` | ~520 KB | Default reference voice (PyTorch). |
+| `voices/af_heart.safetensors` | ~520 KB | Converted default voice. |
+
+Origin: [`hexgrad/Kokoro-82M`](https://huggingface.co/hexgrad/Kokoro-82M) on Hugging Face. The repo ships two binaries / scripts:
+
+**Recipe A — built-in Rust downloader (preferred).** From `~/rust/kokoro-tts`:
+
+```bash
+# 1. Fetch the three files (config.json + kokoro-v1_0.pth + voices/af_heart.pt)
+cargo run --release --bin download-model
+
+# 2. Convert .pth → safetensors (one-time)
+python3 -m pip install torch safetensors huggingface_hub
+python3 scripts/convert_weights.py --input ./models --output ./models
+```
+
+`download-model` hardcodes `REPO_ID = "hexgrad/Kokoro-82M"` and pulls via the `hf-hub` crate. `convert_weights.py` converts both `kokoro-v1_0.pth → model.safetensors` and `voices/af_heart.pt → voices/af_heart.safetensors`.
+
+**Recipe B — `curl` fallback.** If the Rust hf-hub crate hits macOS TLS handshake issues (a known problem in some sandboxed envs), the kokoro-tts README documents direct downloads:
+
+```bash
+mkdir -p ~/rust/kokoro-tts/models/voices
+cd ~/rust/kokoro-tts
+curl -sSL -o models/config.json     "https://huggingface.co/hexgrad/Kokoro-82M/resolve/main/config.json"
+curl -sSL -o models/kokoro-v1_0.pth "https://huggingface.co/hexgrad/Kokoro-82M/resolve/main/kokoro-v1_0.pth"
+curl -sSL -o models/voices/af_heart.pt "https://huggingface.co/hexgrad/Kokoro-82M/resolve/main/voices/af_heart.pt"
+python3 scripts/convert_weights.py --input ./models --output ./models
+```
+
+Additional voices (e.g. `af_bella.pt`) live alongside `af_heart.pt` in the upstream HF repo and are wired the same way (download → re-run `convert_weights.py` → pass `--voice models/voices/<name>.safetensors` to `speak` / `speak-server`).
+
+### LLM model + inference engine (on the box)
+
+The running backend is the **`ds4-server`** binary serving a quantized **DeepSeek V4 Flash** GGUF.
+
+| Asset | Path on box | Approx. size |
+|---|---|---|
+| Server binary | `~/ds4-server` | (unknown — custom binary) |
+| Model weights | `~/gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2.gguf` | (~100 GB-class, quantized) |
+
+The server advertises engine id `ds4.c` and model id `deepseek-v4-flash` at `GET /v1/models`. See the **LLM backend** section below for endpoint quirks.
+
+> **TODO (reconstruction gap):** the provenance of the `ds4-server` binary and the exact GGUF model file is **not documented in this repo set**. Andrew needs to fill in: where the `ds4-server` build comes from (source repo? prebuilt?), and where the quantized DeepSeek V4 Flash GGUF was obtained (Hugging Face mirror? local quantization recipe?).
+
+**Substitution path.** The voice loop is decoupled from this specific backend. Any OpenAI-compatible HTTP server hosting a reasoning-capable model (Qwen3 instruct via `llama-server`, vLLM, etc.) works. Swap by changing `--llm-url` on the agent (see the LLM backend section for which fields the agent sends and which the alternative backend must tolerate).
 
 ## Components
 
@@ -87,7 +231,7 @@ The `[FLUSH]` sentinel is sent on the same UDP path as sentences. Because UDP fr
 
 ## LLM backend
 
-Current backend: **DeepSeek V4 Flash** served by the **ds4.c** inference engine on `http://192.168.0.192:8000`.
+Current backend: **DeepSeek V4 Flash** served by the **ds4.c** inference engine on `http://192.168.0.192:8000`. See **Obtain model artifacts → LLM model + inference engine** for binary/weights provenance.
 
 ### Endpoint shape
 
@@ -146,16 +290,16 @@ The backend is fully selected by `--llm-url`. Any OpenAI-compatible `/v1/chat/co
 Box (Debian/Ubuntu):
 
 ```bash
-sudo apt install meson libclang-dev libc6-dev linux-libc-dev build-essential
+sudo apt install meson libclang-dev libc6-dev linux-libc-dev build-essential pkg-config
 ```
 
-Mac (Homebrew, only if building `webrtc-aec` on Mac for dev/test):
+Mac (Homebrew, only required if building `--features webrtc-aec` on Mac for dev/test):
 
 ```bash
 brew install meson
 ```
 
-`webrtc-audio-processing-sys` builds bundled C++ via meson — both Mac and box need meson when `--features webrtc-aec` is in play.
+`webrtc-audio-processing-sys` builds bundled C++ via meson — both Mac and box need meson when `--features webrtc-aec` is in play. On the box, the CUDA toolkit (`nvcc`, matching driver) must also be installed for `--features cuda` to compile and link.
 
 ### Cargo commands
 
@@ -168,15 +312,41 @@ brew install meson
 | `speak-server` | `~/rust/kokoro-tts` | `cargo build --release --bin speak-server` |
 | `nabu-agent-rust` | `~/rust/nabu-agent-rust` | `cargo build --release --bin nabu-agent-rust` |
 
-## Launch order and incantations
+### Expected build times (cold cache, release mode)
 
-Order: box LLM server (assumed pre-existing) → box `transcribe_live` → Mac `speak-server` → Mac `udp_mic_send` → Mac `nabu-agent-rust`. UDP listeners tolerate starting before their senders, so the order is loose, but the LLM must be reachable before the first user turn.
+- `nemotron-speech` with `cuda,webrtc-aec`: long — minutes to tens of minutes on the Grace box, dominated by candle-kernels CUDA compilation. Subsequent rebuilds are fast.
+- `kokoro-tts` (`speak-server`): several minutes on Mac M1 — candle is sizable.
+- `nabu-agent-rust`: under a minute on Mac M1 once `kokoro-tts` / shared deps are warmed.
+- `udp_mic_send`: trivial; seconds.
 
-### 1. LLM server (box, pre-existing)
+## Bring-up procedure
 
-Assumed already running on `192.168.0.192:8000` (ds4.c serving `deepseek-v4-flash`). Not managed by this project.
+Numbered, ordered, copy-pasteable. Each step has a verification. Order: box LLM → box `transcribe_live` → Mac `speak-server` → Mac `udp_mic_send` → Mac `nabu-agent-rust`. UDP listeners tolerate starting before senders, so order is loose, but the LLM must be reachable before the first user turn.
 
-### 2. `transcribe_live` (box, over SSH)
+> Note on calibration ordering: `transcribe_live` is launched before `speak-server` in the order below. Its `--calibrate-url` POST will fail benignly until `speak-server` comes up (the calibrate is fire-and-forget at startup). The first time you actually want a calibration phrase, restart `transcribe_live` *after* `speak-server` is up, **or** hit `curl -X POST http://127.0.0.1:9878/calibrate` from the Mac.
+
+### 1. Start LLM server on box
+
+```bash
+./ds4-server \
+  -m gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2.gguf \
+  --ctx 256000 \
+  --kv-disk-dir /tmp/ds4-kv \
+  --kv-disk-space-mb 8192 \
+  --host 0.0.0.0
+```
+
+(Runs in the home directory; `gguf/` is a relative path inside `~`.)
+
+**Verify** from the Mac:
+
+```bash
+curl http://192.168.0.192:8000/v1/models
+```
+
+Expect a JSON document with `"id": "deepseek-v4-flash"` and a `supported_parameters` list including `reasoning_effort`.
+
+### 2. Start `transcribe_live` on box (over SSH)
 
 ```bash
 cd ~/rust/nemotron-speech
@@ -194,7 +364,9 @@ RUST_LOG=info ./target/release/transcribe_live \
 
 Notes: `--aec-kernel` is one of `nlms` (default), `spectral`, or `webrtc` (only if built with `--features webrtc-aec`). `--webrtc-stream-delay-ms` is the AEC3 render-to-capture latency hint; 50 ms is right for Andrew's room — sweep for yours. Do not pass `--cpu` on the box; CUDA is the win.
 
-### 3. `speak-server` (Mac)
+**Verify**: log line `listening on 0.0.0.0:9999` (mic) and a separate `reference listener` line for 9998. With `--calibrate-url`, the calibration POST will be retried; expect a benign "connection refused" log if `speak-server` is not up yet.
+
+### 3. Start `speak-server` on Mac
 
 ```bash
 cd ~/rust/kokoro-tts
@@ -207,9 +379,17 @@ RUST_LOG=info ./target/release/speak-server \
   --verbose
 ```
 
-`--save-wav-dir` is optional but useful for after-the-fact AEC debugging. `--reference-out` is what closes the loop with `transcribe_live`'s `--reference-listen`.
+`--save-wav-dir` is optional but useful for after-the-fact AEC debugging. `--reference-out` closes the loop with `transcribe_live`'s `--reference-listen`.
 
-### 4. `udp_mic_send` (Mac)
+**Verify**: from another Mac shell,
+
+```bash
+curl -X POST http://127.0.0.1:9878/calibrate
+```
+
+You should hear the phrase "Recognition ready." through the Mac speakers, and `transcribe_live` on the box should log an AEC delay/gain lock within a second or two.
+
+### 4. Start `udp_mic_send` on Mac
 
 ```bash
 cd ~/rust/nemotron-speech
@@ -218,7 +398,9 @@ cd ~/rust/nemotron-speech
 
 Streams the default cpal input device at 50 pkt/s of 320-sample f32-LE frames.
 
-### 5. `nabu-agent-rust` (Mac) — current production command
+**Verify**: speak into the mic. `transcribe_live` on the box should log per-second AEC diagnostics with non-zero `mic_dBFS` and, after a couple of utterances, emit text on UDP 9876.
+
+### 5. Start `nabu-agent-rust` on Mac
 
 ```bash
 cd ~/rust/nabu-agent-rust
@@ -229,6 +411,17 @@ cd ~/rust/nabu-agent-rust
   --log-llm \
   --system "Reply with one sentence per line. Do not use markdown formatting (no bullets, asterisks, headers, bold or italics). Optimize for text-to-speech: keep responses concise and conversational, avoiding tables and code blocks."
 ```
+
+**Verify**: startup banner shows `reasoning_effort: low` (and the model/thinking/tools fields). The agent should print `bound ASR socket on 0.0.0.0:9876` and `TTS UDP target: 127.0.0.1:9877`.
+
+### 6. End-to-end verification
+
+- Speak a short prompt into the mic ("Count to three.").
+- On the box: `transcribe_live` logs the recognized utterance and ships it to UDP 9876.
+- On the Mac: `nabu-agent-rust` with `--log-llm` dumps a `[llm-request]` line (full `messages` array) on stderr, then a `[llm-response]` line as the stream completes.
+- The agent emits sentences over UDP 9877; on the very first sentence of the turn it prepends a `[FLUSH]` datagram. `speak-server` logs the flush and synthesizes each subsequent sentence.
+- You hear the assistant reply through the Mac speakers.
+- During playback, the reference UDP stream (`speak-server → 192.168.0.192:9998`) keeps the box's AEC from re-transcribing the assistant's voice as the next user turn.
 
 All `nabu-agent-rust` flags:
 
@@ -263,8 +456,12 @@ All `nabu-agent-rust` flags:
 - **First sentence of a new turn is lost** → speak-server flush race. Confirm the agent is using the in-band `[FLUSH]` UDP sentinel (the default since commit `3a0c811`), not the legacy `--tts-flush-url` HTTP POST. The HTTP flush handler can drain UDP datagrams that arrived just behind it.
 - **No audio out of speak-server right after rebuild** → macOS application firewall sees the new binary hash as a new app and prompts on first network use. Acknowledge the popup. If outbound UDP looks broken, this is usually the cause.
 - **Real-time pacing feels marginal** → check whether the UDP paths are routing over Tailscale (`gx10-96b6`) instead of LAN (`192.168.0.192`). LAN only for the audio paths.
-- **AEC ERLE is ~0 dB after restart** → calibration phrase may not have fired. Confirm `transcribe_live` was launched with `--calibrate-url http://192.168.0.175:9878/calibrate` and speak-server's HTTP listener is up before transcribe_live starts.
+- **AEC ERLE is ~0 dB after restart** → calibration phrase may not have fired. Confirm `transcribe_live` was launched with `--calibrate-url http://192.168.0.175:9878/calibrate` and speak-server's HTTP listener is up before transcribe_live starts. Manual recovery: `curl -X POST http://127.0.0.1:9878/calibrate`.
 - **ASR transcribes the assistant's own voice as user input** → AEC is leaking. Either tune `--webrtc-stream-delay-ms`, or rely on the agent's `--echo-dedup-threshold` (default 0.6) as a textual safety net.
+- **`ds4-server` binary missing on box** → provenance is currently undocumented; see **Obtain model artifacts → LLM model + inference engine** and ask Andrew. Workaround: point `--llm-url` at any OpenAI-compatible alternative (e.g. `llama-server` on the box) — the agent does not depend on this specific engine.
+- **Kokoro model files missing** (`speak-server` errors loading `model.safetensors` or `voices/af_heart.safetensors`) → see **Obtain model artifacts → TTS models**. Recipe A (`cargo run --release --bin download-model`) is the primary path; Recipe B (`curl`) is the TLS fallback.
+- **Nemotron model files missing** (`transcribe_live` errors loading `--st` / `--tok` paths) → run `bash tools/get_model.sh` from `~/rust/nemotron-speech`. Idempotent; safe to re-run.
+- **`tools/get_model.sh` fails on torch/safetensors check** → install Python deps: `python3 -m pip install torch safetensors`.
 
 ## Not in scope
 
