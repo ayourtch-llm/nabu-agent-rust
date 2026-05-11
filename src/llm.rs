@@ -11,6 +11,11 @@ pub struct ChatOpts<'a> {
     pub max_tokens: u32,
     pub temperature: f32,
     pub enable_thinking: bool,
+    /// `Some("minimal" | "low" | "medium" | "high")` adds a top-level
+    /// `reasoning_effort` field to the request body (OpenAI o-series style,
+    /// honoured by the DeepSeek V4 Flash backend at 192.168.0.192:8000).
+    /// `None` omits the field entirely.
+    pub reasoning_effort: Option<&'a str>,
     pub tools: Option<&'a [serde_json::Value]>,
 }
 
@@ -44,6 +49,9 @@ where
         "temperature": opts.temperature,
         "chat_template_kwargs": { "enable_thinking": opts.enable_thinking },
     });
+    if let Some(level) = opts.reasoning_effort {
+        body["reasoning_effort"] = serde_json::Value::String(level.to_string());
+    }
     if let Some(tools) = opts.tools {
         if !tools.is_empty() {
             body["tools"] = serde_json::Value::Array(tools.to_vec());

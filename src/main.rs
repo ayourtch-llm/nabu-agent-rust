@@ -35,6 +35,12 @@ struct Args {
     #[arg(long)]
     enable_thinking: bool,
 
+    /// Top-level `reasoning_effort` field for OpenAI-compatible backends
+    /// (e.g. DeepSeek V4 Flash on 192.168.0.192:8000). One of
+    /// `minimal`, `low`, `medium`, `high`, or `none` to omit the field.
+    #[arg(long, default_value = "minimal")]
+    reasoning_effort: String,
+
     /// Bind a UDP socket here for ASR utterances. If unset, read from stdin.
     #[arg(long)]
     asr_addr: Option<String>,
@@ -134,18 +140,27 @@ async fn main() -> Result<()> {
         Some(s) => Conversation::with_system(s),
         None => Conversation::new(),
     };
+    let reasoning_effort_opt: Option<&str> = match args.reasoning_effort.as_str() {
+        "none" => None,
+        other => Some(other),
+    };
     let opts = llm::ChatOpts {
         base_url: &args.llm_url,
         model: &args.model,
         max_tokens: args.max_tokens,
         temperature: args.temperature,
         enable_thinking: args.enable_thinking,
+        reasoning_effort: reasoning_effort_opt,
         tools: if tool_defs.is_empty() { None } else { Some(&tool_defs) },
     };
 
     eprintln!(
-        "nabu-agent: {} (model: {}, thinking: {}, tools: {})",
-        args.llm_url, args.model, args.enable_thinking, tool_defs.len()
+        "nabu-agent: {} (model: {}, thinking: {}, reasoning_effort: {}, tools: {})",
+        args.llm_url,
+        args.model,
+        args.enable_thinking,
+        args.reasoning_effort,
+        tool_defs.len()
     );
 
     let tts_tx = match &args.tts_out {
