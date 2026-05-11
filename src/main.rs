@@ -37,8 +37,8 @@ struct Args {
 
     /// Top-level `reasoning_effort` field for OpenAI-compatible backends
     /// (e.g. DeepSeek V4 Flash on 192.168.0.192:8000). One of
-    /// `minimal`, `low`, `medium`, `high`, or `none` to omit the field.
-    #[arg(long, default_value = "minimal")]
+    /// `low`, `medium`, `high`, or `none` to omit the field.
+    #[arg(long, default_value = "low")]
     reasoning_effort: String,
 
     /// Bind a UDP socket here for ASR utterances. If unset, read from stdin.
