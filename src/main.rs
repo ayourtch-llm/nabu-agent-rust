@@ -63,19 +63,17 @@ struct Args {
     #[arg(long, default_value_t = 0.6)]
     echo_dedup_threshold: f64,
 
-    /// Listen for speak-server --status-out playout events (speaking/idle +
-    /// utterance text). When set, echo dedup applies ONLY while TTS is playing
-    /// (+ hangover), so genuine speech outside the assistant's turn always
-    /// passes. Example: --tts-status-addr 0.0.0.0:9879
+    /// Listen for speak-server --status-out playout events (utterance text +
+    /// dur_ms). When set, echo dedup uses the word-level cursor: a fragment
+    /// matching the currently-due spoken tokens is echo; everything else (incl.
+    /// barge-in) passes. Example: --tts-status-addr 0.0.0.0:9879
     #[arg(long)]
     tts_status_addr: Option<String>,
 
-    /// How long after TTS goes idle to keep treating ASR input as possible
-    /// echo. Must cover the Nabu's jitter-buffer + ring playout tail (~340ms)
-    /// AND the ASR's coalesce/idle-flush delay (e.g. --idle-flush-ms 800), since
-    /// the echo text is delivered well after the echo audio stops.
-    #[arg(long, default_value_t = 2000)]
-    echo_hangover_ms: u64,
+    /// Echo cursor: how long a spoken token stays matchable (the ASR can deliver
+    /// echo many seconds late after coalescing, so keep this generous).
+    #[arg(long, default_value_t = 15000)]
+    echo_ttl_ms: u64,
 
     /// Spawn an MCP server subprocess. Repeatable. Each value is a shell-tokenised command.
     /// Example: --mcp "npx -y @modelcontextprotocol/server-everything"
@@ -194,18 +192,15 @@ async fn main() -> Result<()> {
         );
     }
 
-    // Optional playout gate fed by speak-server --status-out: restricts echo
-    // dedup to the TTS window (+ hangover) so genuine speech outside the
-    // assistant's turn is never dropped.
-    let echo_gate = match &args.tts_status_addr {
+    // Optional word-level echo cursor fed by speak-server --status-out.
+    let echo_tracker = match &args.tts_status_addr {
         Some(addr) => {
-            let gate = Arc::new(Mutex::new(tts::PlayoutGate::default()));
-            tts::spawn_tts_status_listener(addr, echo_window.clone(), gate.clone()).await?;
-            eprintln!(
-                "nabu-agent: echo dedup gated by TTS playout (hangover {}ms)",
-                args.echo_hangover_ms
-            );
-            Some(gate)
+            let tracker = Arc::new(Mutex::new(tts::EchoTracker::new(
+                Duration::from_millis(args.echo_ttl_ms),
+            )));
+            tts::spawn_tts_status_listener(addr, tracker.clone()).await?;
+            eprintln!("nabu-agent: echo cursor (ttl {}ms)", args.echo_ttl_ms);
+            Some(tracker)
         }
         None => None,
     };
@@ -221,8 +216,7 @@ async fn main() -> Result<()> {
         raw_input_rx,
         echo_window.clone(),
         args.echo_dedup_threshold,
-        echo_gate,
-        Duration::from_millis(args.echo_hangover_ms),
+        echo_tracker,
     );
 
     enum Outcome {

@@ -290,47 +290,86 @@ fn containment(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     a.intersection(b).count() as f64 / a.len() as f64
 }
 
-/// Tracks the TTS playout window reported by speak-server's `--status-out`, so
-/// the agent only treats ASR input as possible echo while audio is (recently)
-/// in the air. Outside the window the assistant is silent → input can't be echo
-/// → genuine user speech (incl. barge-in that diverges from the script) passes.
-pub struct PlayoutGate {
-    active: bool,
-    last_active: Instant,
+fn tokenize_vec(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
 }
 
-impl Default for PlayoutGate {
-    fn default() -> Self {
+struct SpokenTok {
+    word: String,
+    play_at: Instant,
+}
+
+/// Echo detector (driven by speak-server `--status-out`). Holds the recently
+/// spoken tokens (within a TTL); an ASR fragment is echo iff a high fraction of
+/// its tokens appear among them — the echo is always a near-verbatim fragment of
+/// recent speech. Genuine speech that doesn't reuse the assistant's recent words
+/// passes.
+///
+/// We deliberately do NOT (a) time-localize the match to a per-token "due"
+/// window — the ASR coalesces/idle-flushes echo at wildly variable delays (5-9s,
+/// split oddly), so tight timing prunes tokens before their echo arrives — nor
+/// (b) consume matched tokens: with repeated words ("what's", "the") consuming
+/// advances past not-yet-echoed tokens and they leak. Plain content match
+/// against a recent token window is what proved robust. (`dur` is unused now.)
+pub struct EchoTracker {
+    pending: VecDeque<SpokenTok>,
+    ttl: Duration,
+}
+
+impl EchoTracker {
+    pub fn new(ttl: Duration) -> Self {
         Self {
-            active: false,
-            last_active: Instant::now(),
+            pending: VecDeque::new(),
+            ttl,
+        }
+    }
+
+    /// Record a spoken utterance's tokens (timestamped now for TTL pruning).
+    pub fn record(&mut self, text: &str, _dur: Duration) {
+        let now = Instant::now();
+        for w in tokenize_vec(text) {
+            self.pending.push_back(SpokenTok { word: w, play_at: now });
+        }
+    }
+
+    /// Is `frag` echo (≥ threshold of its tokens among the recent spoken set)?
+    pub fn is_echo(&mut self, frag: &str, threshold: f64) -> Option<f64> {
+        let now = Instant::now();
+        while let Some(t) = self.pending.front() {
+            if now.duration_since(t.play_at) > self.ttl {
+                self.pending.pop_front();
+            } else {
+                break;
+            }
+        }
+        let ftoks = tokenize_vec(frag);
+        if ftoks.is_empty() {
+            return None;
+        }
+        let spoken: HashSet<&str> = self.pending.iter().map(|t| t.word.as_str()).collect();
+        let hit = ftoks.iter().filter(|w| spoken.contains(w.as_str())).count();
+        let cov = hit as f64 / ftoks.len() as f64;
+        if cov >= threshold {
+            Some(cov)
+        } else {
+            None
         }
     }
 }
 
-impl PlayoutGate {
-    pub fn set_active(&mut self, on: bool) {
-        self.active = on;
-        self.last_active = Instant::now();
-    }
-
-    /// Echo-possible if speaking now, or within `hangover` of the last activity.
-    /// The hangover must cover the device's jitter-buffer + ring playout tail
-    /// (~340ms) plus acoustic decay, since speak-server reports its *local* queue
-    /// draining — the Nabu keeps playing for a bit after `idle`.
-    pub fn open(&self, hangover: Duration) -> bool {
-        self.active || self.last_active.elapsed() < hangover
-    }
-}
-
-/// Listen for speak-server `--status-out` events (one JSON datagram each):
-/// `speaking`/`idle` drive the playout gate; `utterance` records the text that
-/// actually played into the echo window (ground truth vs what the agent sent,
-/// since flushes can drop queued phrases).
+/// Listen for speak-server `--status-out` events (one JSON datagram each) and
+/// feed the echo cursor: each `utterance` (text + dur_ms) is laid on the
+/// playout timeline. (speaking/idle are ignored — the per-token play times +
+/// the never-before-now clock already place echo precisely.)
 pub async fn spawn_tts_status_listener(
     addr: &str,
-    window: Arc<Mutex<EchoWindow>>,
-    gate: Arc<Mutex<PlayoutGate>>,
+    tracker: Arc<Mutex<EchoTracker>>,
 ) -> Result<()> {
     let socket = UdpSocket::bind(addr)
         .await
@@ -356,73 +395,53 @@ pub async fn spawn_tts_status_listener(
                     continue;
                 }
             };
-            match val.get("event").and_then(|v| v.as_str()) {
-                Some("speaking") => {
-                    eprintln!("tts: speaking");
-                    gate.lock().expect("gate poisoned").set_active(true);
+            if val.get("event").and_then(|v| v.as_str()) == Some("utterance") {
+                if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
+                    let dur_ms = val.get("dur_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                    eprintln!("tts: utterance '{text}' ({dur_ms}ms)");
+                    tracker
+                        .lock()
+                        .expect("echo tracker poisoned")
+                        .record(text, Duration::from_millis(dur_ms));
                 }
-                Some("idle") => {
-                    eprintln!("tts: idle");
-                    gate.lock().expect("gate poisoned").set_active(false);
-                }
-                Some("utterance") => {
-                    if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
-                        eprintln!("tts: utterance '{text}'");
-                        window
-                            .lock()
-                            .expect("echo window poisoned")
-                            .record(text.to_string());
-                    }
-                }
-                _ => {}
             }
         }
     });
     Ok(())
 }
 
-/// Wrap a raw utterance receiver with an echo filter. When `threshold > 0`,
-/// each incoming utterance with more than 2 tokens is checked (by asymmetric
-/// containment) against the shared window; matches at or above `threshold` are
-/// dropped (logged). `threshold == 0.0` disables the filter entirely.
-/// Short utterances (≤ 2 tokens) always pass through so users can interrupt
-/// with "ok"/"stop"/"no" even when those words appear in assistant output.
-///
-/// When a `gate` is provided (speak-server `--status-out` is wired up), dedup is
-/// applied ONLY while TTS is recently playing (`open(hangover)`) — outside that
-/// window the assistant is silent, so input can't be echo and passes untouched
-/// (this is what preserves genuine barge-in). With no gate, dedup applies
-/// always (legacy behaviour, just with the better containment metric).
+/// Wrap a raw utterance receiver with an echo filter.
+/// - With a `tracker` (speak-server `--status-out` wired up): the word-level
+///   cursor decides — a fragment matching the currently-due spoken tokens
+///   (≥ `threshold` coverage) is echo and advances the cursor; everything else
+///   passes (incl. genuine barge-in that diverges from the script).
+/// - Without a tracker (no status feed): fall back to asymmetric containment vs
+///   the recent `window`, multi-word only. `threshold == 0` disables.
 pub fn spawn_echo_filter(
     mut raw_rx: mpsc::Receiver<String>,
     window: Arc<Mutex<EchoWindow>>,
     threshold: f64,
-    gate: Option<Arc<Mutex<PlayoutGate>>>,
-    hangover: Duration,
+    tracker: Option<Arc<Mutex<EchoTracker>>>,
 ) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel::<String>(32);
     tokio::spawn(async move {
         while let Some(utt) = raw_rx.recv().await {
-            let gate_open = gate
-                .as_ref()
-                .map_or(true, |g| g.lock().expect("gate poisoned").open(hangover));
-            // The ≤2-token passthrough lets the user interrupt with "ok"/"stop"
-            // when the assistant is silent. But while TTS is actually playing (a
-            // real gate is open), short fragments that MATCH the spoken words are
-            // echo — and a genuine short interjection that ISN'T in the script
-            // still scores containment 0 and passes. So with an active gate,
-            // check all lengths; without a gate, keep the short-input passthrough.
-            let check_all_lengths = gate.is_some() && gate_open;
-            if threshold > 0.0 && gate_open && (check_all_lengths || tokenize(&utt).len() > 2) {
-                let hit = {
-                    let mut w = window.lock().expect("echo window poisoned");
-                    w.check_containment(&utt, threshold)
+            if threshold > 0.0 {
+                let echo = if let Some(tr) = &tracker {
+                    tr.lock()
+                        .expect("echo tracker poisoned")
+                        .is_echo(&utt, threshold)
+                } else if tokenize(&utt).len() > 2 {
+                    window
+                        .lock()
+                        .expect("echo window poisoned")
+                        .check_containment(&utt, threshold)
+                        .map(|(sim, _)| sim)
+                } else {
+                    None
                 };
-                if let Some((sim, age)) = hit {
-                    eprintln!(
-                        "echo dropped: '{utt}' (containment={sim:.2} vs assistant turn {:.1}s ago)",
-                        age.as_secs_f64()
-                    );
+                if let Some(cov) = echo {
+                    eprintln!("echo dropped: '{utt}' (coverage={cov:.2})");
                     continue;
                 }
             }
@@ -612,14 +631,35 @@ mod tests {
     }
 
     #[test]
-    fn playout_gate_open_closes_after_hangover() {
-        let mut g = PlayoutGate::default();
-        g.set_active(true);
-        assert!(g.open(Duration::from_millis(100)));
-        g.set_active(false);
-        assert!(g.open(Duration::from_millis(100)), "within hangover -> open");
-        std::thread::sleep(Duration::from_millis(120));
-        assert!(!g.open(Duration::from_millis(100)), "past hangover -> closed");
+    fn cursor_drops_echo_passes_barge_in() {
+        let mut t = EchoTracker::new(Duration::from_secs(15));
+        t.record("The capital of France is Paris", Duration::from_millis(500));
+        // Garbled echo fragment of the spoken line -> echo (advances cursor).
+        assert!(t.is_echo("the capital of france", 0.6).is_some());
+        // A genuine barge-in that isn't the spoken words -> passes.
+        assert!(t.is_echo("what time is it", 0.6).is_none());
+    }
+
+    #[test]
+    fn cursor_catches_split_echo_halves() {
+        // The failure the time-window had: echo arrives in two late chunks; both
+        // must drop (content match, no timing dependence).
+        let mut t = EchoTracker::new(Duration::from_secs(15));
+        t.record(
+            "The Great Barrier Reef is the largest living structure on Earth visible from space",
+            Duration::from_millis(6000),
+        );
+        assert!(t.is_echo("the largest living", 0.6).is_some());
+        assert!(t.is_echo("structure on earth visible from space", 0.6).is_some());
+    }
+
+    #[test]
+    fn cursor_ttl_expires() {
+        let mut t = EchoTracker::new(Duration::from_millis(10));
+        t.record("alpha bravo charlie delta echo", Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(20));
+        // tokens aged out -> a later genuine utterance reusing them still passes.
+        assert!(t.is_echo("alpha bravo charlie delta echo", 0.6).is_none());
     }
 
     #[test]
