@@ -210,8 +210,27 @@ impl EchoWindow {
     }
 
     /// Returns Some((similarity, age)) of the best match above `threshold`,
-    /// or None.
+    /// or None. (Symmetric Jaccard — kept for reference/tests; the live filter
+    /// uses `check_containment`.)
+    #[allow(dead_code)]
     pub fn check(&mut self, text: &str, threshold: f64) -> Option<(f64, Duration)> {
+        self.best(text, threshold, jaccard)
+    }
+
+    /// Like `check`, but scores with asymmetric *containment* (what fraction of
+    /// the incoming fragment is covered by a recorded turn). Robust to the echo
+    /// being a short or partly-garbled fragment of a long spoken sentence, which
+    /// symmetric Jaccard misses (the long turn's extra tokens swell the union).
+    pub fn check_containment(&mut self, text: &str, threshold: f64) -> Option<(f64, Duration)> {
+        self.best(text, threshold, containment)
+    }
+
+    fn best(
+        &mut self,
+        text: &str,
+        threshold: f64,
+        score: fn(&HashSet<String>, &HashSet<String>) -> f64,
+    ) -> Option<(f64, Duration)> {
         self.prune();
         let toks_a = tokenize(text);
         if toks_a.is_empty() {
@@ -220,7 +239,7 @@ impl EchoWindow {
         let mut best: Option<(f64, Instant)> = None;
         for (t, s) in &self.entries {
             let toks_b = tokenize(s);
-            let sim = jaccard(&toks_a, &toks_b);
+            let sim = score(&toks_a, &toks_b);
             if sim >= threshold && best.map_or(true, |(b, _)| sim > b) {
                 best = Some((sim, *t));
             }
@@ -250,6 +269,7 @@ fn tokenize(text: &str) -> HashSet<String> {
         .collect()
 }
 
+#[allow(dead_code)]
 fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 0.0;
@@ -259,28 +279,148 @@ fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     inter as f64 / union as f64
 }
 
+/// Asymmetric containment: fraction of the *first* set's tokens also present in
+/// the second. Not penalised when `b` (a whole TTS turn) dwarfs `a` (a short
+/// ASR fragment), so fragmented/garbled echo of a long sentence still scores
+/// high — the failure mode symmetric Jaccard had against streaming echo.
+fn containment(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() {
+        return 0.0;
+    }
+    a.intersection(b).count() as f64 / a.len() as f64
+}
+
+/// Tracks the TTS playout window reported by speak-server's `--status-out`, so
+/// the agent only treats ASR input as possible echo while audio is (recently)
+/// in the air. Outside the window the assistant is silent → input can't be echo
+/// → genuine user speech (incl. barge-in that diverges from the script) passes.
+pub struct PlayoutGate {
+    active: bool,
+    last_active: Instant,
+}
+
+impl Default for PlayoutGate {
+    fn default() -> Self {
+        Self {
+            active: false,
+            last_active: Instant::now(),
+        }
+    }
+}
+
+impl PlayoutGate {
+    pub fn set_active(&mut self, on: bool) {
+        self.active = on;
+        self.last_active = Instant::now();
+    }
+
+    /// Echo-possible if speaking now, or within `hangover` of the last activity.
+    /// The hangover must cover the device's jitter-buffer + ring playout tail
+    /// (~340ms) plus acoustic decay, since speak-server reports its *local* queue
+    /// draining — the Nabu keeps playing for a bit after `idle`.
+    pub fn open(&self, hangover: Duration) -> bool {
+        self.active || self.last_active.elapsed() < hangover
+    }
+}
+
+/// Listen for speak-server `--status-out` events (one JSON datagram each):
+/// `speaking`/`idle` drive the playout gate; `utterance` records the text that
+/// actually played into the echo window (ground truth vs what the agent sent,
+/// since flushes can drop queued phrases).
+pub async fn spawn_tts_status_listener(
+    addr: &str,
+    window: Arc<Mutex<EchoWindow>>,
+    gate: Arc<Mutex<PlayoutGate>>,
+) -> Result<()> {
+    let socket = UdpSocket::bind(addr)
+        .await
+        .with_context(|| format!("binding --tts-status-addr {addr}"))?;
+    eprintln!(
+        "nabu-agent: TTS status listening on {}",
+        socket.local_addr()?
+    );
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let n = match socket.recv_from(&mut buf).await {
+                Ok((n, _)) => n,
+                Err(e) => {
+                    warn!("tts-status recv error: {e}");
+                    continue;
+                }
+            };
+            let val: serde_json::Value = match serde_json::from_slice(&buf[..n]) {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!("tts-status bad json: {e}");
+                    continue;
+                }
+            };
+            match val.get("event").and_then(|v| v.as_str()) {
+                Some("speaking") => {
+                    eprintln!("tts: speaking");
+                    gate.lock().expect("gate poisoned").set_active(true);
+                }
+                Some("idle") => {
+                    eprintln!("tts: idle");
+                    gate.lock().expect("gate poisoned").set_active(false);
+                }
+                Some("utterance") => {
+                    if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
+                        eprintln!("tts: utterance '{text}'");
+                        window
+                            .lock()
+                            .expect("echo window poisoned")
+                            .record(text.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    Ok(())
+}
+
 /// Wrap a raw utterance receiver with an echo filter. When `threshold > 0`,
-/// each incoming utterance with more than 2 tokens is checked against the
-/// shared window; matches at or above `threshold` are dropped (logged).
-/// `threshold == 0.0` disables the filter entirely (forwards everything).
+/// each incoming utterance with more than 2 tokens is checked (by asymmetric
+/// containment) against the shared window; matches at or above `threshold` are
+/// dropped (logged). `threshold == 0.0` disables the filter entirely.
 /// Short utterances (≤ 2 tokens) always pass through so users can interrupt
 /// with "ok"/"stop"/"no" even when those words appear in assistant output.
+///
+/// When a `gate` is provided (speak-server `--status-out` is wired up), dedup is
+/// applied ONLY while TTS is recently playing (`open(hangover)`) — outside that
+/// window the assistant is silent, so input can't be echo and passes untouched
+/// (this is what preserves genuine barge-in). With no gate, dedup applies
+/// always (legacy behaviour, just with the better containment metric).
 pub fn spawn_echo_filter(
     mut raw_rx: mpsc::Receiver<String>,
     window: Arc<Mutex<EchoWindow>>,
     threshold: f64,
+    gate: Option<Arc<Mutex<PlayoutGate>>>,
+    hangover: Duration,
 ) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel::<String>(32);
     tokio::spawn(async move {
         while let Some(utt) = raw_rx.recv().await {
-            if threshold > 0.0 && tokenize(&utt).len() > 2 {
+            let gate_open = gate
+                .as_ref()
+                .map_or(true, |g| g.lock().expect("gate poisoned").open(hangover));
+            // The ≤2-token passthrough lets the user interrupt with "ok"/"stop"
+            // when the assistant is silent. But while TTS is actually playing (a
+            // real gate is open), short fragments that MATCH the spoken words are
+            // echo — and a genuine short interjection that ISN'T in the script
+            // still scores containment 0 and passes. So with an active gate,
+            // check all lengths; without a gate, keep the short-input passthrough.
+            let check_all_lengths = gate.is_some() && gate_open;
+            if threshold > 0.0 && gate_open && (check_all_lengths || tokenize(&utt).len() > 2) {
                 let hit = {
                     let mut w = window.lock().expect("echo window poisoned");
-                    w.check(&utt, threshold)
+                    w.check_containment(&utt, threshold)
                 };
                 if let Some((sim, age)) = hit {
                     eprintln!(
-                        "echo dropped: '{utt}' (sim={sim:.2} vs assistant turn {:.1}s ago)",
+                        "echo dropped: '{utt}' (containment={sim:.2} vs assistant turn {:.1}s ago)",
                         age.as_secs_f64()
                     );
                     continue;
@@ -451,6 +591,35 @@ mod tests {
             sim >= 0.99,
             "exact repeat similarity should be ~1.0, got {sim}"
         );
+    }
+
+    #[test]
+    fn containment_catches_garbled_fragment_jaccard_misses() {
+        // The assistant said a long sentence; the mic echo is transcribed as a
+        // short, partly-garbled fragment ("seals"->"salves","breath"->"bread").
+        let mut w = EchoWindow::new(Duration::from_secs(30));
+        w.record("Seals can slow their heart rate and hold their breath for forty minutes.".into());
+        let frag = "salves can hold their bread";
+        // Jaccard is dragged down by the long turn's extra tokens -> misses at 0.6.
+        assert!(
+            w.check(frag, 0.6).is_none(),
+            "jaccard should miss the garbled fragment"
+        );
+        // Containment scores the fragment's own coverage: {can,hold,their} of
+        // {salves,can,hold,their,bread} = 3/5 = 0.6 -> caught.
+        let hit = w.check_containment(frag, 0.6);
+        assert!(hit.is_some(), "containment should catch the echo fragment");
+    }
+
+    #[test]
+    fn playout_gate_open_closes_after_hangover() {
+        let mut g = PlayoutGate::default();
+        g.set_active(true);
+        assert!(g.open(Duration::from_millis(100)));
+        g.set_active(false);
+        assert!(g.open(Duration::from_millis(100)), "within hangover -> open");
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(!g.open(Duration::from_millis(100)), "past hangover -> closed");
     }
 
     #[test]

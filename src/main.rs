@@ -56,12 +56,26 @@ struct Args {
     #[arg(long)]
     tts_flush_url: Option<String>,
 
-    /// Drop incoming ASR utterances whose Jaccard token-similarity with a
-    /// recent assistant sentence (last 30s) is at or above this threshold.
-    /// 0.0 disables. Short inputs (≤2 tokens) always pass through so the
-    /// user can still interrupt with "ok"/"stop"/"no".
+    /// Drop incoming ASR utterances whose token *containment* in a recent
+    /// assistant sentence (last 30s) is at or above this threshold. 0.0
+    /// disables. Short inputs (≤2 tokens) always pass through so the user can
+    /// still interrupt with "ok"/"stop"/"no".
     #[arg(long, default_value_t = 0.6)]
     echo_dedup_threshold: f64,
+
+    /// Listen for speak-server --status-out playout events (speaking/idle +
+    /// utterance text). When set, echo dedup applies ONLY while TTS is playing
+    /// (+ hangover), so genuine speech outside the assistant's turn always
+    /// passes. Example: --tts-status-addr 0.0.0.0:9879
+    #[arg(long)]
+    tts_status_addr: Option<String>,
+
+    /// How long after TTS goes idle to keep treating ASR input as possible
+    /// echo. Must cover the Nabu's jitter-buffer + ring playout tail (~340ms)
+    /// AND the ASR's coalesce/idle-flush delay (e.g. --idle-flush-ms 800), since
+    /// the echo text is delivered well after the echo audio stops.
+    #[arg(long, default_value_t = 2000)]
+    echo_hangover_ms: u64,
 
     /// Spawn an MCP server subprocess. Repeatable. Each value is a shell-tokenised command.
     /// Example: --mcp "npx -y @modelcontextprotocol/server-everything"
@@ -180,6 +194,22 @@ async fn main() -> Result<()> {
         );
     }
 
+    // Optional playout gate fed by speak-server --status-out: restricts echo
+    // dedup to the TTS window (+ hangover) so genuine speech outside the
+    // assistant's turn is never dropped.
+    let echo_gate = match &args.tts_status_addr {
+        Some(addr) => {
+            let gate = Arc::new(Mutex::new(tts::PlayoutGate::default()));
+            tts::spawn_tts_status_listener(addr, echo_window.clone(), gate.clone()).await?;
+            eprintln!(
+                "nabu-agent: echo dedup gated by TTS playout (hangover {}ms)",
+                args.echo_hangover_ms
+            );
+            Some(gate)
+        }
+        None => None,
+    };
+
     let raw_input_rx = match &args.asr_addr {
         Some(addr) => asr::spawn_udp_listener(addr).await?,
         None => {
@@ -187,8 +217,13 @@ async fn main() -> Result<()> {
             spawn_stdin_reader()
         }
     };
-    let mut input_rx =
-        tts::spawn_echo_filter(raw_input_rx, echo_window.clone(), args.echo_dedup_threshold);
+    let mut input_rx = tts::spawn_echo_filter(
+        raw_input_rx,
+        echo_window.clone(),
+        args.echo_dedup_threshold,
+        echo_gate,
+        Duration::from_millis(args.echo_hangover_ms),
+    );
 
     enum Outcome {
         Done(anyhow::Result<llm::StreamOutcome>),
