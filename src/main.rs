@@ -105,6 +105,24 @@ struct Args {
 /// inadvertently swallows the just-arrived first sentence of the new turn.
 /// UDP from a single sender preserves order, so the sentinel is processed
 /// strictly before the first sentence that follows it.
+/// Control token the model emits (per ECHO_INSTRUCTION) when it judges an
+/// incoming utterance to be an echo of its own recent speech. The model won't
+/// reliably emit an *empty* reply when told to stay silent, so we have it emit
+/// this sentinel and enforce the silence here in code.
+const ECHO_SENTINEL: &str = "[ECHO]";
+
+/// Appended to the user-supplied system prompt so the [ECHO] protocol stays in
+/// sync with is_echo_sentinel() regardless of the persona prompt.
+const ECHO_INSTRUCTION: &str = "\n\nThe microphone sometimes transcribes your own spoken replies back to you as garbled, partial, or repeated fragments of what you just said. If an incoming message looks like an echo of your own recent words rather than a genuine new request from the user, reply with exactly [ECHO] and nothing else. The [ECHO] marker is the one exception to any no-symbols rule: output it verbatim, including the square brackets, with no other text.";
+
+/// True if the model's reply is the echo sentinel (tolerating leading
+/// whitespace and any trailing punctuation the model may tack on).
+fn is_echo_sentinel(text: &str) -> bool {
+    text.trim_start()
+        .to_ascii_uppercase()
+        .starts_with(ECHO_SENTINEL)
+}
+
 fn flush_speak_queue_if_pending(pending: &mut bool, tx: &mpsc::Sender<tts::PacerMsg>) {
     if !std::mem::replace(pending, false) {
         return;
@@ -155,10 +173,13 @@ async fn main() -> Result<()> {
     }
     let tool_defs: Vec<serde_json::Value> = registry.openai_tool_defs();
 
-    let mut conv = match args.system.as_deref() {
-        Some(s) => Conversation::with_system(s),
-        None => Conversation::new(),
+    // Bake the [ECHO] echo-suppression protocol into the system prompt so it
+    // stays in sync with is_echo_sentinel() regardless of the persona prompt.
+    let system_prompt = match args.system.as_deref() {
+        Some(s) => format!("{s}{ECHO_INSTRUCTION}"),
+        None => ECHO_INSTRUCTION.trim_start().to_string(),
     };
+    let mut conv = Conversation::with_system(&system_prompt);
     let reasoning_effort_opt: Option<&str> = match args.reasoning_effort.as_str() {
         "none" => None,
         other => Some(other),
@@ -264,10 +285,15 @@ async fn main() -> Result<()> {
                 print!("{d}");
                 let _ = std::io::stdout().flush();
                 if let Some(p) = &tts {
-                    for sentence in splitter.push(d) {
-                        echo_window.lock().expect("echo window poisoned").record(sentence.clone());
-                        flush_speak_queue_if_pending(&mut pending_flush, &p.tx);
-                        let _ = p.tx.try_send(tts::PacerMsg::Speak(sentence));
+                    // Suppress all speech for a turn the model has flagged as an
+                    // echo of itself. [ECHO] has no sentence punctuation, so the
+                    // splitter buffers it until flush — nothing leaks mid-stream.
+                    if !is_echo_sentinel(&full) {
+                        for sentence in splitter.push(d) {
+                            echo_window.lock().expect("echo window poisoned").record(sentence.clone());
+                            flush_speak_queue_if_pending(&mut pending_flush, &p.tx);
+                            let _ = p.tx.try_send(tts::PacerMsg::Speak(sentence));
+                        }
                     }
                 }
             }) => Outcome::Done(res),
@@ -281,18 +307,28 @@ async fn main() -> Result<()> {
                     eprintln!("[llm-response] {}", stream_out.text);
                 }
                 if let Some(p) = &tts {
-                    if let Some(tail) = splitter.flush() {
-                        echo_window
-                            .lock()
-                            .expect("echo window poisoned")
-                            .record(tail.clone());
-                        flush_speak_queue_if_pending(&mut pending_flush, &p.tx);
-                        let _ = p.tx.try_send(tts::PacerMsg::Speak(tail));
+                    if !is_echo_sentinel(&full) {
+                        if let Some(tail) = splitter.flush() {
+                            echo_window
+                                .lock()
+                                .expect("echo window poisoned")
+                                .record(tail.clone());
+                            flush_speak_queue_if_pending(&mut pending_flush, &p.tx);
+                            let _ = p.tx.try_send(tts::PacerMsg::Speak(tail));
+                        }
                     }
                 }
                 if stream_out.tool_calls.is_empty() {
                     // Plain text turn complete.
-                    conv.push_assistant(stream_out.text);
+                    if is_echo_sentinel(&stream_out.text) {
+                        // Echo: speech was already suppressed above. Drop the
+                        // echo user turn so it doesn't pollute the context, and
+                        // don't record the sentinel as an assistant reply.
+                        eprintln!("🔇 echo suppressed");
+                        conv.messages.pop();
+                    } else {
+                        conv.push_assistant(stream_out.text);
+                    }
                     if !asr_open { return Ok(()); }
                     match input_rx.recv().await {
                         Some(utt) => {
@@ -368,7 +404,7 @@ async fn main() -> Result<()> {
             }
             Outcome::Interrupt(Some(new_utt)) => {
                 eprintln!("[interrupted]");
-                if !full.is_empty() {
+                if !full.is_empty() && !is_echo_sentinel(&full) {
                     conv.push_assistant(full);
                 }
                 eprintln!("[user] {new_utt}");
@@ -377,7 +413,7 @@ async fn main() -> Result<()> {
             }
             Outcome::Interrupt(None) => {
                 asr_open = false;
-                if !full.is_empty() {
+                if !full.is_empty() && !is_echo_sentinel(&full) {
                     conv.push_assistant(full);
                 }
             }

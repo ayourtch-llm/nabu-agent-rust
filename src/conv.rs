@@ -43,6 +43,7 @@ pub struct Conversation {
 }
 
 impl Conversation {
+    #[allow(dead_code)] // kept as a public constructor; agent always uses with_system
     pub fn new() -> Self { Self::default() }
 
     pub fn with_system(s: impl Into<String>) -> Self {
