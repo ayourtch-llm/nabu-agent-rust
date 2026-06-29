@@ -49,6 +49,13 @@ struct Args {
     #[arg(long)]
     tts_out: Option<String>,
 
+    /// Pace sentences to speak-server so at most ~this many ms of audio is
+    /// queued downstream (needs --tts-status-addr for the dur_ms feedback).
+    /// Keeps the queue shallow → crisp barge-in flush + stable reference timing
+    /// for a software echo filter. Larger = smoother playout, slower flush.
+    #[arg(long, default_value_t = 1000)]
+    tts_lead_ms: u64,
+
     /// Best-effort HTTP POST (no body) to this URL when the user interrupts
     /// mid-reply, telling speak-server to drop its queued TTS audio so the
     /// speakers actually go quiet within ~200ms. Off by default; opt-in.
@@ -98,13 +105,13 @@ struct Args {
 /// inadvertently swallows the just-arrived first sentence of the new turn.
 /// UDP from a single sender preserves order, so the sentinel is processed
 /// strictly before the first sentence that follows it.
-fn flush_speak_queue_if_pending(pending: &mut bool, tx: &mpsc::Sender<String>) {
+fn flush_speak_queue_if_pending(pending: &mut bool, tx: &mpsc::Sender<tts::PacerMsg>) {
     if !std::mem::replace(pending, false) {
         return;
     }
-    match tx.try_send("[FLUSH]".to_string()) {
-        Ok(()) => eprintln!("tts flush UDP sentinel sent"),
-        Err(e) => tracing::warn!("tts flush UDP sentinel send failed: {e}"),
+    match tx.try_send(tts::PacerMsg::Flush) {
+        Ok(()) => eprintln!("tts flush sentinel sent"),
+        Err(e) => tracing::warn!("tts flush sentinel send failed: {e}"),
     }
 }
 
@@ -175,8 +182,15 @@ async fn main() -> Result<()> {
         tool_defs.len()
     );
 
-    let tts_tx = match &args.tts_out {
-        Some(target) => Some(tts::spawn_udp_sender(target).await?),
+    let tts = match &args.tts_out {
+        Some(target) => {
+            let udp_tx = tts::spawn_udp_sender(target).await?;
+            let paced = args.tts_status_addr.is_some();
+            if paced {
+                eprintln!("nabu-agent: TTS pacing on (lead {}ms)", args.tts_lead_ms);
+            }
+            Some(tts::spawn_tts_pacer(udp_tx, args.tts_lead_ms, paced))
+        }
         None => None,
     };
 
@@ -198,7 +212,8 @@ async fn main() -> Result<()> {
             let tracker = Arc::new(Mutex::new(tts::EchoTracker::new(
                 Duration::from_millis(args.echo_ttl_ms),
             )));
-            tts::spawn_tts_status_listener(addr, tracker.clone()).await?;
+            let dur_tx = tts.as_ref().map(|p| p.dur_tx.clone());
+            tts::spawn_tts_status_listener(addr, Some(tracker.clone()), dur_tx).await?;
             eprintln!("nabu-agent: echo cursor (ttl {}ms)", args.echo_ttl_ms);
             Some(tracker)
         }
@@ -248,11 +263,11 @@ async fn main() -> Result<()> {
                 full.push_str(d);
                 print!("{d}");
                 let _ = std::io::stdout().flush();
-                if let Some(tx) = &tts_tx {
+                if let Some(p) = &tts {
                     for sentence in splitter.push(d) {
                         echo_window.lock().expect("echo window poisoned").record(sentence.clone());
-                        flush_speak_queue_if_pending(&mut pending_flush, tx);
-                        let _ = tx.try_send(sentence);
+                        flush_speak_queue_if_pending(&mut pending_flush, &p.tx);
+                        let _ = p.tx.try_send(tts::PacerMsg::Speak(sentence));
                     }
                 }
             }) => Outcome::Done(res),
@@ -265,14 +280,14 @@ async fn main() -> Result<()> {
                 if args.log_llm {
                     eprintln!("[llm-response] {}", stream_out.text);
                 }
-                if let Some(tx) = &tts_tx {
+                if let Some(p) = &tts {
                     if let Some(tail) = splitter.flush() {
                         echo_window
                             .lock()
                             .expect("echo window poisoned")
                             .record(tail.clone());
-                        flush_speak_queue_if_pending(&mut pending_flush, tx);
-                        let _ = tx.try_send(tail);
+                        flush_speak_queue_if_pending(&mut pending_flush, &p.tx);
+                        let _ = p.tx.try_send(tts::PacerMsg::Speak(tail));
                     }
                 }
                 if stream_out.tool_calls.is_empty() {

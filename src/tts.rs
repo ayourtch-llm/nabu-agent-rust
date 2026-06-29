@@ -80,6 +80,108 @@ pub async fn spawn_udp_sender(target: &str) -> Result<mpsc::Sender<String>> {
     Ok(tx)
 }
 
+/// Message to the TTS pacer.
+pub enum PacerMsg {
+    /// A sentence to speak (queued, then released paced to playout).
+    Speak(String),
+    /// Drop everything not yet spoken (barge-in / new turn) and tell
+    /// speak-server to flush its queue.
+    Flush,
+}
+
+/// Handle to the TTS pacer task.
+pub struct Pacer {
+    /// The LLM-stream callback + barge-in path send here.
+    pub tx: mpsc::Sender<PacerMsg>,
+    /// The status listener pushes each utterance's `dur_ms` here so the pacer
+    /// can release the next sentence paced to actual playout.
+    pub dur_tx: mpsc::Sender<u64>,
+}
+
+/// Spawn the TTS pacer between the LLM-sentence stream and the UDP sender.
+///
+/// The LLM emits sentences far faster than they can be spoken. Sending them all
+/// at once made speak-server synthesize a deep queue: a barge-in flush left
+/// seconds of audio still playing, and — because the reference RTP is emitted
+/// at *synthesis* time — the rtp-aec echo filter saw the reference arrive in a
+/// burst ahead of playout, smearing its delay alignment.
+///
+/// So we pace: keep at most ~`lead_ms` of audio queued downstream, estimated
+/// from the `dur_ms` the status listener feeds back, releasing the next
+/// sentence only once the previous one's duration is known and the queued lead
+/// has drained to the target. speak-server's queue stays shallow → crisp
+/// barge-in AND synthesis tracks playout (stable reference timing for rtp-aec).
+///
+/// `paced=false` (no `--tts-status-addr` feedback) forwards immediately =
+/// the legacy behaviour.
+pub fn spawn_tts_pacer(udp_tx: mpsc::Sender<String>, lead_ms: u64, paced: bool) -> Pacer {
+    let (tx, mut rx) = mpsc::channel::<PacerMsg>(256);
+    let (dur_tx, mut dur_rx) = mpsc::channel::<u64>(64);
+    tokio::spawn(async move {
+        let mut pending: VecDeque<String> = VecDeque::new();
+        // When the audio queued downstream is estimated to finish.
+        let mut queued_until: Option<Instant> = None;
+        // A sentence was sent and we're waiting for its dur_ms (keeps at most
+        // one un-synthesized sentence outstanding → tight reference timing).
+        let mut awaiting = false;
+        let mut last_send = Instant::now();
+        let lead = Duration::from_millis(lead_ms);
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                msg = rx.recv() => {
+                    match msg {
+                        None => break,
+                        Some(PacerMsg::Flush) => {
+                            pending.clear();
+                            queued_until = None;
+                            awaiting = false;
+                            let _ = udp_tx.try_send("[FLUSH]".to_string());
+                        }
+                        Some(PacerMsg::Speak(s)) => {
+                            if paced {
+                                pending.push_back(s);
+                            } else {
+                                let _ = udp_tx.try_send(s);
+                            }
+                        }
+                    }
+                }
+                Some(d) = dur_rx.recv() => {
+                    let base = queued_until
+                        .map(|q| q.max(Instant::now()))
+                        .unwrap_or_else(Instant::now);
+                    queued_until = Some(base + Duration::from_millis(d));
+                    awaiting = false;
+                }
+                _ = tick.tick() => {
+                    // Watchdog: never wedge if a dur_ms event was lost.
+                    if awaiting && last_send.elapsed() > Duration::from_secs(3) {
+                        awaiting = false;
+                    }
+                }
+            }
+            if paced {
+                while !awaiting && !pending.is_empty() {
+                    let remaining = queued_until
+                        .map(|q| q.saturating_duration_since(Instant::now()))
+                        .unwrap_or(Duration::ZERO);
+                    if remaining <= lead {
+                        let s = pending.pop_front().unwrap();
+                        let _ = udp_tx.try_send(s);
+                        awaiting = true;
+                        last_send = Instant::now();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    Pacer { tx, dur_tx }
+}
+
 /// Abbreviations whose trailing dot does NOT end a sentence.
 /// Matched case-insensitively against the alphanumeric+internal-dot token
 /// preceding the candidate dot.
@@ -369,7 +471,8 @@ impl EchoTracker {
 /// the never-before-now clock already place echo precisely.)
 pub async fn spawn_tts_status_listener(
     addr: &str,
-    tracker: Arc<Mutex<EchoTracker>>,
+    tracker: Option<Arc<Mutex<EchoTracker>>>,
+    dur_tx: Option<mpsc::Sender<u64>>,
 ) -> Result<()> {
     let socket = UdpSocket::bind(addr)
         .await
@@ -399,10 +502,16 @@ pub async fn spawn_tts_status_listener(
                 if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
                     let dur_ms = val.get("dur_ms").and_then(|v| v.as_u64()).unwrap_or(0);
                     eprintln!("tts: utterance '{text}' ({dur_ms}ms)");
-                    tracker
-                        .lock()
-                        .expect("echo tracker poisoned")
-                        .record(text, Duration::from_millis(dur_ms));
+                    if let Some(t) = &tracker {
+                        t.lock()
+                            .expect("echo tracker poisoned")
+                            .record(text, Duration::from_millis(dur_ms));
+                    }
+                    // Feed the pacer so it can release the next sentence paced
+                    // to playout.
+                    if let Some(d) = &dur_tx {
+                        let _ = d.try_send(dur_ms);
+                    }
                 }
             }
         }
