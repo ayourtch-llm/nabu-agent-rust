@@ -54,6 +54,23 @@ impl Conversation {
         self.messages.push(Message::user(s));
     }
 
+    /// Append text to the last message if it's a user turn (space-joined),
+    /// used to re-merge an utterance the ASR split across datagrams. Returns
+    /// false if the last message isn't a user turn (caller should push_user).
+    pub fn append_to_last_user(&mut self, s: &str) -> bool {
+        if let Some(last) = self.messages.last_mut() {
+            if last.role == "user" {
+                let c = last.content.get_or_insert_with(String::new);
+                if !c.is_empty() {
+                    c.push(' ');
+                }
+                c.push_str(s);
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn push_assistant(&mut self, s: impl Into<String>) {
         self.messages.push(Message::assistant(s));
     }

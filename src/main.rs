@@ -82,6 +82,25 @@ struct Args {
     #[arg(long, default_value_t = 15000)]
     echo_ttl_ms: u64,
 
+    /// Coalesce ASR fragments at turn start: after the first fragment of a new
+    /// turn, keep appending any that arrive within this many ms of the previous
+    /// one before firing the LLM, so an utterance the ASR split across datagrams
+    /// is reunited. Applies ONLY when idle/starting a turn — a barge-in during a
+    /// reply stays an immediate interrupt. 0 = disabled. Costs up to this much
+    /// added latency from "user stops" to "LLM fires". Tune to the real
+    /// inter-fragment gap (watch the [user] logs with the live mic).
+    #[arg(long, default_value_t = 450)]
+    input_debounce_ms: u64,
+
+    /// Treat a new utterance arriving within this many ms of a turn starting as
+    /// a *continuation* (the ASR split one utterance across datagrams) rather
+    /// than a barge-in, even if the reply has already started streaming. 0 =
+    /// only merge while still waiting for the first token (the safe default that
+    /// never swallows a genuine quick interrupt). Try ~700 if fast-LLM splits
+    /// still slip through.
+    #[arg(long, default_value_t = 0)]
+    continuation_grace_ms: u64,
+
     /// Light one LED on the Nabu device blue (over its HTTP control endpoint)
     /// while a request is in flight to the LLM, then turn it off when the
     /// response starts coming back. Non-blocking; failures are ignored. Value
@@ -133,6 +152,35 @@ fn is_echo_sentinel(text: &str) -> bool {
     text.trim_start()
         .to_ascii_uppercase()
         .starts_with(ECHO_SENTINEL)
+}
+
+/// Wait for the next utterance, then coalesce any follow-on fragments that
+/// arrive within `debounce_ms` of the previous one (space-joined), reuniting an
+/// utterance the ASR split across datagrams before we fire the LLM. The first
+/// recv blocks indefinitely (idle, waiting for the user); only the follow-ons
+/// are time-boxed. Returns None when the channel closes. Used only at turn-start
+/// recv points, so a barge-in mid-reply is unaffected.
+async fn coalesce_utterance(
+    rx: &mut mpsc::Receiver<String>,
+    debounce_ms: u64,
+) -> Option<String> {
+    let mut acc = rx.recv().await?;
+    if debounce_ms == 0 {
+        return Some(acc);
+    }
+    loop {
+        match tokio::time::timeout(Duration::from_millis(debounce_ms), rx.recv()).await {
+            Ok(Some(next)) => {
+                if !acc.is_empty() {
+                    acc.push(' ');
+                }
+                acc.push_str(&next);
+            }
+            Ok(None) => break, // channel closed; return what we have
+            Err(_) => break,   // quiet for debounce_ms; the utterance is complete
+        }
+    }
+    Some(acc)
 }
 
 /// Non-blocking "request in flight" indicator: drives one LED on the Nabu
@@ -327,7 +375,9 @@ async fn main() -> Result<()> {
         Interrupt(Option<String>),
     }
 
-    let Some(first) = input_rx.recv().await else { return Ok(()) };
+    let Some(first) = coalesce_utterance(&mut input_rx, args.input_debounce_ms).await else {
+        return Ok(());
+    };
     eprintln!("[user] {first}");
     conv.push_user(first);
 
@@ -346,6 +396,7 @@ async fn main() -> Result<()> {
             l.thinking();
         }
         let mut led_streaming = false;
+        let req_start = std::time::Instant::now();
         if args.log_llm {
             match serde_json::to_string_pretty(&conv.messages) {
                 Ok(s) => eprintln!("[llm-request] {s}"),
@@ -415,7 +466,7 @@ async fn main() -> Result<()> {
                         conv.push_assistant(stream_out.text);
                     }
                     if !asr_open { return Ok(()); }
-                    match input_rx.recv().await {
+                    match coalesce_utterance(&mut input_rx, args.input_debounce_ms).await {
                         Some(utt) => {
                             eprintln!("[user] {utt}");
                             conv.push_user(utt);
@@ -478,7 +529,7 @@ async fn main() -> Result<()> {
                 }
                 conv.messages.pop();
                 if !asr_open { return Ok(()); }
-                match input_rx.recv().await {
+                match coalesce_utterance(&mut input_rx, args.input_debounce_ms).await {
                     Some(utt) => {
                         eprintln!("[user] {utt}");
                         conv.push_user(utt);
@@ -488,13 +539,30 @@ async fn main() -> Result<()> {
                 }
             }
             Outcome::Interrupt(Some(new_utt)) => {
-                eprintln!("[interrupted]");
-                if !full.is_empty() && !is_echo_sentinel(&full) {
-                    conv.push_assistant(full);
+                // Continuation vs barge-in: if the assistant hasn't said
+                // anything yet (still waiting for the first token), the ASR
+                // almost certainly split one utterance across datagrams — merge
+                // it into the pending user turn and re-ask the whole thing
+                // rather than killing the first half. The optional grace window
+                // extends this a bit past first-token for fast-LLM splits.
+                let continuation = full.is_empty()
+                    || (args.continuation_grace_ms > 0
+                        && req_start.elapsed() < Duration::from_millis(args.continuation_grace_ms));
+                if continuation {
+                    eprintln!("[continuation] +{new_utt}");
+                    if !conv.append_to_last_user(&new_utt) {
+                        conv.push_user(new_utt);
+                    }
+                    pending_flush = true;
+                } else {
+                    eprintln!("[interrupted]");
+                    if !is_echo_sentinel(&full) {
+                        conv.push_assistant(full);
+                    }
+                    eprintln!("[user] {new_utt}");
+                    conv.push_user(new_utt);
+                    pending_flush = true;
                 }
-                eprintln!("[user] {new_utt}");
-                conv.push_user(new_utt);
-                pending_flush = true;
             }
             Outcome::Interrupt(None) => {
                 asr_open = false;
