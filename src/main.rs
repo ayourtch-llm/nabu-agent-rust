@@ -82,6 +82,18 @@ struct Args {
     #[arg(long, default_value_t = 15000)]
     echo_ttl_ms: u64,
 
+    /// Light one LED on the Nabu device blue (over its HTTP control endpoint)
+    /// while a request is in flight to the LLM, then turn it off when the
+    /// response starts coming back. Non-blocking; failures are ignored. Value
+    /// is the device host or host:port (e.g. 192.168.0.183). Unset = disabled.
+    #[arg(long)]
+    led_addr: Option<String>,
+
+    /// Which LED index (0..11) the in-flight indicator uses. Avoid 6 (wake) and
+    /// 11 (recording). Only used with --led-addr.
+    #[arg(long, default_value_t = 0)]
+    led_index: u8,
+
     /// Spawn an MCP server subprocess. Repeatable. Each value is a shell-tokenised command.
     /// Example: --mcp "npx -y @modelcontextprotocol/server-everything"
     #[arg(long)]
@@ -123,6 +135,52 @@ fn is_echo_sentinel(text: &str) -> bool {
         .starts_with(ECHO_SENTINEL)
 }
 
+/// Non-blocking "request in flight" indicator: drives one LED on the Nabu
+/// device over its HTTP control endpoint (`/cmd?c=led <idx> <r> <g> <b>`).
+/// on()/off() each fire-and-forget a GET on a spawned task, so the agent's
+/// request path never blocks on (or fails because of) the device.
+#[derive(Clone)]
+struct LedNotifier {
+    client: reqwest::Client,
+    url: String,
+    index: u8,
+}
+
+impl LedNotifier {
+    fn new(client: reqwest::Client, addr: &str, index: u8) -> Self {
+        let base = if addr.starts_with("http://") || addr.starts_with("https://") {
+            addr.trim_end_matches('/').to_string()
+        } else {
+            format!("http://{}", addr.trim_end_matches('/'))
+        };
+        Self { client, url: format!("{base}/cmd"), index }
+    }
+
+    fn send(&self, cmd: String) {
+        let client = self.client.clone();
+        let url = self.url.clone();
+        tokio::spawn(async move {
+            let _ = client
+                .get(&url)
+                .query(&[("c", cmd)])
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await;
+        });
+    }
+
+    /// Blue on the configured LED.
+    fn on(&self) {
+        self.send(format!("led {} 0 0 64", self.index));
+    }
+
+    /// Turn just that LED off (not the global `off`, which would also clear the
+    /// wake/recording indicators).
+    fn off(&self) {
+        self.send(format!("led {} 0 0 0", self.index));
+    }
+}
+
 fn flush_speak_queue_if_pending(pending: &mut bool, tx: &mpsc::Sender<tts::PacerMsg>) {
     if !std::mem::replace(pending, false) {
         return;
@@ -159,6 +217,10 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let client = reqwest::Client::new();
+    let led = args.led_addr.as_deref().map(|addr| {
+        eprintln!("nabu-agent: LED in-flight indicator -> {addr} (led {})", args.led_index);
+        LedNotifier::new(client.clone(), addr, args.led_index)
+    });
 
     // Spawn MCP servers
     let mut registry = mcp::ToolRegistry::new();
@@ -273,6 +335,12 @@ async fn main() -> Result<()> {
     loop {
         let mut full = String::new();
         let mut splitter = tts::SentenceSplitter::new();
+        // Request in flight: light the indicator LED; cleared on the first
+        // response token below (with a fallback clear after the select).
+        if let Some(l) = &led {
+            l.on();
+        }
+        let mut led_lit = led.is_some();
         if args.log_llm {
             match serde_json::to_string_pretty(&conv.messages) {
                 Ok(s) => eprintln!("[llm-request] {s}"),
@@ -281,6 +349,13 @@ async fn main() -> Result<()> {
         }
         let outcome = tokio::select! {
             res = llm::stream_chat(&client, &opts, &conv.messages, |d| {
+                // Response is coming back: clear the in-flight LED on first token.
+                if led_lit {
+                    if let Some(l) = &led {
+                        l.off();
+                    }
+                    led_lit = false;
+                }
                 full.push_str(d);
                 print!("{d}");
                 let _ = std::io::stdout().flush();
@@ -299,6 +374,13 @@ async fn main() -> Result<()> {
             }) => Outcome::Done(res),
             new_utt = input_rx.recv(), if asr_open => Outcome::Interrupt(new_utt),
         };
+        // Fallback: ensure the LED is cleared even if no token ever arrived
+        // (empty reply, interrupt before first token, or LLM error).
+        if led_lit {
+            if let Some(l) = &led {
+                l.off();
+            }
+        }
         println!();
 
         match outcome {
