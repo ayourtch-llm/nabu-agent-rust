@@ -169,9 +169,14 @@ impl LedNotifier {
         });
     }
 
-    /// Blue on the configured LED.
-    fn on(&self) {
-        self.send(format!("led {} 0 0 64", self.index));
+    /// Blue: request sent, waiting for the model to respond. Full brightness.
+    fn thinking(&self) {
+        self.send(format!("led {} 0 0 255", self.index));
+    }
+
+    /// Yellow: the response has started streaming back. Full brightness.
+    fn streaming(&self) {
+        self.send(format!("led {} 255 255 0", self.index));
     }
 
     /// Turn just that LED off (not the global `off`, which would also clear the
@@ -335,12 +340,12 @@ async fn main() -> Result<()> {
     loop {
         let mut full = String::new();
         let mut splitter = tts::SentenceSplitter::new();
-        // Request in flight: light the indicator LED; cleared on the first
-        // response token below (with a fallback clear after the select).
+        // Request in flight: blue while waiting, yellow once the response
+        // starts streaming (below), off when the turn is done (after select).
         if let Some(l) = &led {
-            l.on();
+            l.thinking();
         }
-        let mut led_lit = led.is_some();
+        let mut led_streaming = false;
         if args.log_llm {
             match serde_json::to_string_pretty(&conv.messages) {
                 Ok(s) => eprintln!("[llm-request] {s}"),
@@ -349,12 +354,13 @@ async fn main() -> Result<()> {
         }
         let outcome = tokio::select! {
             res = llm::stream_chat(&client, &opts, &conv.messages, |d| {
-                // Response is coming back: clear the in-flight LED on first token.
-                if led_lit {
+                // Response is streaming back: switch the LED blue -> yellow on
+                // the first token.
+                if !led_streaming {
                     if let Some(l) = &led {
-                        l.off();
+                        l.streaming();
                     }
-                    led_lit = false;
+                    led_streaming = true;
                 }
                 full.push_str(d);
                 print!("{d}");
@@ -374,12 +380,9 @@ async fn main() -> Result<()> {
             }) => Outcome::Done(res),
             new_utt = input_rx.recv(), if asr_open => Outcome::Interrupt(new_utt),
         };
-        // Fallback: ensure the LED is cleared even if no token ever arrived
-        // (empty reply, interrupt before first token, or LLM error).
-        if led_lit {
-            if let Some(l) = &led {
-                l.off();
-            }
+        // Turn done (or interrupted / errored / empty): clear the LED.
+        if let Some(l) = &led {
+            l.off();
         }
         println!();
 
