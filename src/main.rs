@@ -110,7 +110,7 @@ fn flush_speak_queue_if_pending(pending: &mut bool, tx: &mpsc::Sender<tts::Pacer
         return;
     }
     match tx.try_send(tts::PacerMsg::Flush) {
-        Ok(()) => eprintln!("tts flush sentinel sent"),
+        Ok(()) => eprint!("🫸"),
         Err(e) => tracing::warn!("tts flush sentinel send failed: {e}"),
     }
 }
