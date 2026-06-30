@@ -7,6 +7,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
 mod asr;
+mod command;
 mod conv;
 mod llm;
 mod mcp;
@@ -124,6 +125,26 @@ struct Args {
     /// stderr each turn. Useful for reasoning about prompt assembly.
     #[arg(long)]
     log_llm: bool,
+
+    /// rtp-aec HTTP control base URL (e.g. http://127.0.0.1:9988). Enables the
+    /// spoken "capture" command: saying the capture phrase dumps the recent
+    /// ring-buffer window to a file via rtp-aec's /dump. Unset = disabled.
+    #[arg(long)]
+    aec_ctl: Option<String>,
+
+    /// Directory rtp-aec writes capture dumps to (same host as rtp-aec — it does
+    /// the write). Auto-created. Files are nabu-cap-NNNN.bin, auto-incrementing.
+    #[arg(long, default_value = "nabu-captures")]
+    capture_dir: String,
+
+    /// How many recent seconds the spoken capture command dumps from the ring.
+    #[arg(long, default_value_t = 30)]
+    capture_secs: u64,
+
+    /// Spoken trigger phrase (matched as normalized consecutive words in an ASR
+    /// utterance). The utterance is consumed — it never reaches the LLM.
+    #[arg(long, default_value = "capture nabu buffer")]
+    capture_phrase: String,
 }
 
 /// First-emit-per-turn gate. Flips `pending` to false whether or not the
@@ -363,12 +384,29 @@ async fn main() -> Result<()> {
             spawn_stdin_reader()
         }
     };
-    let mut input_rx = tts::spawn_echo_filter(
+    let filtered_rx = tts::spawn_echo_filter(
         raw_input_rx,
         echo_window.clone(),
         args.echo_dedup_threshold,
         echo_tracker,
     );
+
+    // Spoken control commands (e.g. "capture nabu buffer") are intercepted here,
+    // after echo filtering and before the LLM. Disabled unless --aec-ctl is set.
+    let capture_cfg = args.aec_ctl.as_ref().map(|ctl| command::CaptureCfg {
+        ctl: ctl.clone(),
+        dir: args.capture_dir.clone(),
+        secs: args.capture_secs,
+        phrase: args.capture_phrase.clone(),
+        led: command::led_target(&args.led_addr),
+    });
+    if let Some(cfg) = &capture_cfg {
+        eprintln!(
+            "nabu-agent: spoken capture enabled — phrase '{}' -> {}/dump (last {}s) into {}/",
+            cfg.phrase, cfg.ctl, cfg.secs, cfg.dir
+        );
+    }
+    let mut input_rx = command::spawn_command_filter(filtered_rx, client.clone(), capture_cfg);
 
     enum Outcome {
         Done(anyhow::Result<llm::StreamOutcome>),
