@@ -95,13 +95,16 @@ fn next_capture_path(dir: &str) -> PathBuf {
 async fn do_capture(client: &reqwest::Client, cfg: &CaptureCfg) {
     let path = next_capture_path(&cfg.dir);
     let path_str = path.to_string_lossy().to_string();
-    let url = format!("{}/dump", cfg.ctl.trim_end_matches('/'));
-    let secs = cfg.secs.to_string();
-    let resp = client
-        .get(&url)
-        .query(&[("last", secs.as_str()), ("path", path_str.as_str())])
-        .send()
-        .await;
+    // Build the query manually (NOT reqwest .query(), which percent-encodes the
+    // path's slashes; rtp-aec's naive parser wants the raw path). Our paths are
+    // generated (no spaces/&/=), so this is safe.
+    let url = format!(
+        "{}/dump?last={}&path={}",
+        cfg.ctl.trim_end_matches('/'),
+        cfg.secs,
+        path_str
+    );
+    let resp = client.get(&url).send().await;
     match resp {
         Ok(r) => {
             let body = r.text().await.unwrap_or_default();
